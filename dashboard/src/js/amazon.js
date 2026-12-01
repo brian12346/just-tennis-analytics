@@ -565,16 +565,20 @@
     if (!S.db || !A.start) return;
     const id = ++A.reqId; A.loading = true; A.err = null; A.fresh = !!fresh; renderSales();
     try {
-      const [days, labels] = await Promise.all([
+      const [days] = await Promise.all([
         A.basis === "order" ? loadOrderBasis(A.start, A.end) : shipDays(A.start, A.end),
-        loadLabels(A.start, A.end).catch(() => null),
         loadApiDays(A.start, A.end).catch(e => { A.api.err = e; }),
       ]);
       if (id !== A.reqId) return;
       A.days = days.sort((a, b) => a.date.localeCompare(b.date));
-      A.labels = labels;
+      A.labels = null;
     } catch (e) { if (id === A.reqId) A.err = e; }
     if (id === A.reqId) { A.loading = false; A.skuShown = 100; A.oShown = 200; renderSales(); }
+    // Veeqo labels after the days (a long range is a heavy query; it shouldn't slow the days down), then draw again
+    if (id === A.reqId && !A.err) {
+      const labels = await dbRetry(() => loadLabels(A.start, A.end), 1).catch(() => null);
+      if (id === A.reqId && labels) { A.labels = labels; renderSales(); }
+    }
   }
 
   // ---------- shipping labels bought in Veeqo (FBM orders; billed to a card, so not in Amazon's payments) ----------
@@ -618,22 +622,26 @@
     return out.concat(got);
   }
 
-  // By order date, built live in the database (3 days per call keeps each reply small) — only for today and yesterday
+  // By order date, built live in the database (one day per call keeps each call short) — only for today and yesterday
   // and for days not stored yet; every other day is stored (jt.docs amzodays, rebuilt hourly/nightly; migration 084).
   async function liveOrderDays(start, end) {
-    const chunks = []; for (let d = start; d <= end; d = addDays(d, 3)) { const e = addDays(d, 2); chunks.push([d, e > end ? end : e]); }
-    const parts = await Promise.all(chunks.map(([a, b]) => window.JT.rows([`jt.amazon_orderday_docs(${window.JT.day(a)}, ${window.JT.day(b)})`], "", A.fresh)
+    const chunks = []; for (let d = start; d <= end; d = addDays(d, 1)) chunks.push([d, d]);
+    const parts = await Promise.all(chunks.map(([a, b]) => dbRetry(() => window.JT.rows([`jt.amazon_orderday_docs(${window.JT.day(a)}, ${window.JT.day(b)})`], "", A.fresh))
       .then(r => { const v = r[0] && r[0][0]; return Array.isArray(v) ? v : typeof v === "string" ? JSON.parse(v) : []; })));
     return [].concat(...parts);
   }
+  // A busy database sometimes runs a call past its time limit (scheduled jobs, several panels loading at once):
+  // try such a call again, up to twice, before giving up.
+  const dbRetry = (f, n = 2) => f().catch(e => n > 0 && /statement timeout|didn't respond|timed out/i.test(String((e && e.message) || e))
+    ? new Promise(r => setTimeout(r, 1500 * (3 - n))).then(() => dbRetry(f, n - 1)) : Promise.reject(e));
   // Stored days (one doc per day, id = the date, ~65 KB each): read by id in 14-day pieces, so a long range (YTD is
   // 20+ MB) isn't one huge reply that runs past the database's time limit.
   async function docsBetween(coll, a, b) {
     const runs = [];
     for (let d = a; d <= b; ) { const e = addDays(d, 13) > b ? b : addDays(d, 13); runs.push([d, e]); d = addDays(e, 1); }
     const J = window.JT;
-    const parts = await Promise.all(runs.map(([x, y]) => J.rows(["data"],
-      `from jt.docs where collection = ${J.q(coll)} and id between ${J.q(x)} and ${J.q(y)}`, A.fresh)));
+    const parts = await Promise.all(runs.map(([x, y]) => dbRetry(() => J.rows(["data"],
+      `from jt.docs where collection = ${J.q(coll)} and id between ${J.q(x)} and ${J.q(y)}`, A.fresh))));
     return [].concat(...parts).map(r => typeof r[0] === "string" ? JSON.parse(r[0]) : r[0]).filter(Boolean);
   }
   async function storedOrderDays(a, b) {
