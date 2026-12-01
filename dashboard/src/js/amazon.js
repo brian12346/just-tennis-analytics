@@ -626,7 +626,16 @@
       .then(r => { const v = r[0] && r[0][0]; return Array.isArray(v) ? v : typeof v === "string" ? JSON.parse(v) : []; })));
     return [].concat(...parts);
   }
-  const docsBetween = (coll, a, b) => S.db.collection(coll).where("date", ">=", a).where("date", "<=", b).limit(400).get().then(snap => snap.docs.map(d => d.data()));
+  // Stored days (one doc per day, id = the date, ~65 KB each): read by id in 14-day pieces, so a long range (YTD is
+  // 20+ MB) isn't one huge reply that runs past the database's time limit.
+  async function docsBetween(coll, a, b) {
+    const runs = [];
+    for (let d = a; d <= b; ) { const e = addDays(d, 13) > b ? b : addDays(d, 13); runs.push([d, e]); d = addDays(e, 1); }
+    const J = window.JT;
+    const parts = await Promise.all(runs.map(([x, y]) => J.rows(["data"],
+      `from jt.docs where collection = ${J.q(coll)} and id between ${J.q(x)} and ${J.q(y)}`, A.fresh)));
+    return [].concat(...parts).map(r => typeof r[0] === "string" ? JSON.parse(r[0]) : r[0]).filter(Boolean);
+  }
   async function storedOrderDays(a, b) {
     const docs = await docsBetween("amzodays", a, b), have = new Set(docs.map(d => d.date)), gaps = [];
     for (let d = a; d <= b; d = addDays(d, 1)) if (!have.has(d)) { const g = gaps[gaps.length - 1]; if (g && addDays(g[1], 1) === d) g[1] = d; else gaps.push([d, d]); }
