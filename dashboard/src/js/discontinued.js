@@ -200,6 +200,10 @@
         <label class="btn sm" for="dc-file">Choose Excel or CSV…</label><input type="file" id="dc-file" accept=".xlsx,.xls,.csv,.txt" hidden>
         ${U && U.file ? `<span class="muted small">${esc(U.file)}</span>` : '<span class="muted small">Item # / UPC, cost, MSRP and status (available, discontinued, backorder) columns are found by their headings.</span>'}</div>
       ${body}</section>
+      <section class="panel dc-up"><div class="dc-bar"><b>Send a vendor our list to clean up</b>
+        <label class="small">Vendor <input class="inp" id="dc-xvendor" list="dc-vendors" value="${esc(D.xv || "")}" placeholder="Vendor" style="width:150px"></label>
+        <button class="btn sm" type="button" data-dc-export ${D.xbusy ? "disabled" : ""}>${D.xbusy ? "Building…" : "Download Excel for the vendor"}</button>
+        <span class="muted small">${D.xmsg ? esc(D.xmsg) : "Everything we carry from them (not archived): item #, UPC and what we have on file, with blank columns for their current cost, MSRP, status, replacement and ETA. Email it to the rep; when it comes back, upload it above — the columns are read by their headings."}</span></div></section>
       <section class="panel"><div class="panel-head"><h2>Pricelists</h2><span class="muted small">Claude can also read availability from a dealer portal (e.g. Head OMS) and add it here — ask in Claude.</span></div>${hist}</section>`;
   }
 
@@ -231,6 +235,7 @@
     if ((b = q("[data-dc-one]"))) { const v = D.cat && D.cat.byId.get(b.dataset.dcOne); return mark([b.dataset.dcOne], true, `${esc(v ? v.title : "Product")} marked discontinued.`); }
     if (q("[data-dc-cancel]")) { D.up = null; render(); return; }
     if (q("[data-dc-save]")) return saveList();
+    if (q("[data-dc-export]")) return exportForVendor();
   });
   tab.addEventListener("change", (e) => {
     const t = e.target;
@@ -239,6 +244,7 @@
     if (t.id === "dc-uvendor" && D.up) { D.up.vendor = t.value.trim(); if (D.cat) { const v = D.cat.vendors.find(x => x.toLowerCase() === D.up.vendor.toLowerCase()); if (v) D.up.vendor = v; } if (D.up.rows) match(D.up); render(); return; }
     if (t.id === "dc-uvendor") { D.up = { vendor: t.value.trim(), full: $("dc-ufull").checked }; D.up.rows = undefined; return; }
     if (t.id === "dc-ufull" && D.up) { D.up.full = t.checked; return; }
+    if (t.id === "dc-xvendor") { D.xv = t.value.trim(); D.xmsg = ""; return; }
     if (t.id === "dc-sheet" && D.up) { D.up.sheet = +t.value; pickSheet(D.up); match(D.up); render(); return; }
     if (t.dataset.dcCol && D.up) { const v = t.value; if (v === "") delete D.up.map[t.dataset.dcCol]; else D.up.map[t.dataset.dcCol] = +v; match(D.up); render(); }
   });
@@ -247,6 +253,51 @@
     if (t.id === "dc-q") { D.q = t.value; clearTimeout(t._t); t._t = setTimeout(render, 150); return; }
     if (t.id === "dc-mq") { D.mark.q = t.value; clearTimeout(t._t); t._t = setTimeout(() => { const h = $("dc-mres"); if (h) h.innerHTML = markResults(); }, 150); }
   });
+  // ---------- a list for the vendor to clean up (Dec 2, Brian) ----------
+  // One row per size / color we carry from the vendor (not archived). Their columns (cost, MSRP, status, replacement, ETA)
+  // come before ours ("on file"), so when the filled-in file is uploaded above, the heading matcher picks theirs.
+  async function exportForVendor() {
+    const cat = await catalog().catch(() => null);
+    const typed = String(D.xv || ($("dc-xvendor") || {}).value || "").trim();
+    const vendor = cat ? cat.vendors.find(v => v.toLowerCase() === typed.toLowerCase()) : null;
+    if (!vendor) { D.xmsg = typed ? `No products with vendor "${typed}".` : "Pick a vendor first."; render(); return; }
+    D.xv = vendor; D.xbusy = true; D.xmsg = ""; render();
+    try {
+      const rows = await JT.rows(["coalesce(i.item_code, v.sku, '')", "coalesce(v.product_title, '')", "coalesce(nullif(v.variant_title, 'Default Title'), '')", "coalesce(v.sku, '')",
+        "coalesce(v.barcode, '')", "v.unit_cost", "s.list_cost", "s.msrp", "v.price",
+        "case when s.discontinued then 'Discontinued' else coalesce(initcap(s.availability), '') end", "to_char(s.list_at, 'YYYY-MM-DD')", "upper(coalesce(v.status, ''))"],
+        `from jt.variants v left join jt.product_status s on s.variant_id = v.variant_id
+         left join lateral (select x.item_code from jt.vendor_items x where x.variant_id = v.variant_id and lower(x.vendor) = lower(v.vendor) order by x.updated_at desc limit 1) i on true
+         where v.removed_at is null and v.vendor = ${JT.q(vendor)} and upper(coalesce(v.status, '')) <> 'ARCHIVED'
+         order by v.product_title, v.sku`, true);
+      if (!rows.length) throw new Error(`Nothing active from ${vendor}.`);
+      const X = await xlsx();
+      const head = ["Item #", "Description", "Size / color", "UPC", "Your current cost", "MSRP", "Status (Active / Discontinued / Backorder)", "ETA if backorder",
+        "Replacement item # (if discontinued)", "Correct UPC if ours is wrong", "Notes", "On file: what we pay", "On file: list cost", "On file: MSRP", "On file: our price", "On file: status", "Our SKU"];
+      const n = (v) => v == null || v === "" ? "" : +v;
+      const aoa = [head, ...rows.map(r => [r[0], r[1], r[2], r[4], "", "", "", "", "", "", "", n(r[5]), n(r[6]), n(r[7]), n(r[8]), r[9] + (r[10] ? ` (list of ${r[10]})` : "") + (r[11] === "DRAFT" ? " · draft" : ""), r[3]])];
+      const ws = X.utils.aoa_to_sheet(aoa);
+      ws["!cols"] = [16, 44, 18, 15, 13, 10, 26, 13, 20, 18, 24, 13, 13, 12, 12, 22, 18].map(w => ({ wch: w }));
+      ws["!autofilter"] = { ref: X.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: aoa.length - 1, c: head.length - 1 } }) };
+      ws["!freeze"] = { xSplit: 0, ySplit: 1 };
+      for (let r = 1; r < aoa.length; r++) for (const c of [11, 12, 13, 14]) { const a = X.utils.encode_cell({ r, c }); if (ws[a] && ws[a].t === "n") ws[a].z = "$#,##0.00"; }
+      const info = X.utils.aoa_to_sheet([[`Just Tennis — ${vendor} products we carry`], [`Sent ${new Date().toLocaleDateString("en-US")}`], [],
+        ["Please fill in the columns from \"Your current cost\" through \"Notes\" on the Products sheet:"],
+        ["• Your current cost and MSRP to us"], ["• Status: Active, Discontinued or Backorder (with an ETA)"], ["• For discontinued items, the replacement item # if there is one"],
+        ["• If a UPC is wrong, the correct one"], [], ["The \"On file\" columns are what we have today — please leave them as they are."], ["Please don't add or remove columns; you can add rows for new items we should carry."], [], ["Thank you!"]]);
+      info["!cols"] = [{ wch: 90 }];
+      const wb = X.utils.book_new();
+      X.utils.book_append_sheet(wb, ws, "Products");
+      X.utils.book_append_sheet(wb, info, "Instructions");
+      const name = `Just Tennis - ${vendor.replace(/[^\w &'-]+/g, "").trim()} pricelist to review - ${new Date().toLocaleDateString("en-CA")}.xlsx`;
+      const blob = new Blob([X.write(wb, { bookType: "xlsx", type: "array" })], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+      const dl = window.claude && window.claude.use ? await window.claude.use("downloads").catch(() => null) : null;
+      if (dl && dl.save) await dl.save({ filename: name, data: blob, mimeType: blob.type });
+      else { const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 10000); }
+      D.xmsg = `${rows.length} ${vendor} products in ${name}. When it comes back, upload it above (leave "It's the complete list" off unless they sent everything).`;
+    } catch (e) { D.xmsg = e && e.code === "declined" ? "" : "Couldn't build the file: " + (JT.message ? JT.message(e) : e.message || e); }
+    D.xbusy = false; render();
+  }
   async function saveList() {
     const U = D.up; if (!U || !U.rows) return;
     U.saving = true; render();
