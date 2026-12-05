@@ -15,6 +15,9 @@
 //              catalog, company metafields, contact role, welcome email; saves the ids; status approved.
 //              Re-running after a failure picks up where it stopped (ids saved as they are made).
 //   decline {id, reason?}
+//   accounts                                     -> {companies: [...], tiers, terms}  every Shopify B2B company with its
+//                                                   locations' tier (from catalog), other catalogs, terms, tax, open balance
+//   account_set {company_id, location_id, tier_key ("" = none), terms_days (0 = prepay), credit_limit, remove_catalog_ids?}
 import { createClient } from "jsr:@supabase/supabase-js@2";
 
 const CORS = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-jt-key", "Access-Control-Allow-Methods": "POST, OPTIONS" };
@@ -217,6 +220,112 @@ async function approve(b: any, who: string) {
   return { ok: true, company_id: companyId, location_id: locationId, contact_id: contactId, tier: tier.key, role: role?.name || null };
 }
 
+
+// ---------- accounts (every Shopify company, not only ones that applied here)
+const ACCOUNTS_Q = `query($after: String) { companies(first: 50, after: $after, sortKey: NAME) { pageInfo { hasNextPage endCursor }
+  nodes { id name externalId createdAt totalSpent { amount } ordersCount { count }
+    mainContact { id customer { displayName defaultEmailAddress { emailAddress } defaultPhoneNumber { phoneNumber } } }
+    tier: metafield(namespace: "custom", key: "wholesale_tier") { value } credit: metafield(namespace: "custom", key: "credit_limit") { value }
+    locations(first: 20) { nodes { id name shippingAddress { city zoneCode } taxSettings { taxExempt taxExemptions taxRegistrationId }
+      buyerExperienceConfiguration { paymentTermsTemplate { id name dueInDays } checkoutToDraft }
+      catalogs(first: 10) { nodes { id title } } } } } } }`;
+const OPEN_Q = `query($after: String) { orders(first: 100, after: $after, query: "financial_status:pending OR financial_status:partially_paid", sortKey: CREATED_AT, reverse: true) {
+  pageInfo { hasNextPage endCursor } nodes { name createdAt purchasingEntity { ... on PurchasingCompany { company { id } location { id } } } totalOutstandingSet { shopMoney { amount } } } } }`;
+async function accounts() {
+  const { data: tiers } = await admin.rpc("jt_wholesale_get", { p_id: "00000000-0000-0000-0000-000000000000" });
+  const tierList = (tiers?.tiers || []).filter((t: any) => t.active);
+  const byCat = new Map(tierList.map((t: any) => [t.catalog_id, t]));
+  const companies: any[] = []; let after: string | null = null;
+  for (let i = 0; i < 10; i++) {
+    const d = await gql(ACCOUNTS_Q, { after });
+    companies.push(...d.companies.nodes);
+    if (!d.companies.pageInfo.hasNextPage) break; after = d.companies.pageInfo.endCursor;
+  }
+  const open = new Map<string, { amount: number; orders: string[] }>(); after = null;
+  for (let i = 0; i < 5; i++) {
+    const d = await gql(OPEN_Q, { after });
+    for (const o of d.orders.nodes) {
+      const cid = o.purchasingEntity?.company?.id; if (!cid) continue;
+      const amt = Number(o.totalOutstandingSet?.shopMoney?.amount || 0); if (amt <= 0) continue;
+      const e = open.get(cid) || { amount: 0, orders: [] }; e.amount += amt; e.orders.push(o.name); open.set(cid, e);
+    }
+    if (!d.orders.pageInfo.hasNextPage) break; after = d.orders.pageInfo.endCursor;
+  }
+  const credit = (v: any) => { try { return v ? Number(JSON.parse(v).amount) : null; } catch (_) { return null; } };
+  const out = companies.map((c: any) => ({
+    id: c.id, name: c.name, external_id: c.externalId, since: c.createdAt, spent: Number(c.totalSpent?.amount || 0), orders: c.ordersCount?.count || 0,
+    contact: c.mainContact?.customer?.displayName || "", email: c.mainContact?.customer?.defaultEmailAddress?.emailAddress || "",
+    phone: c.mainContact?.customer?.defaultPhoneNumber?.phoneNumber || "",
+    tier_meta: c.tier?.value || null, credit_limit: credit(c.credit?.value), open: open.get(c.id)?.amount || 0, open_orders: open.get(c.id)?.orders || [],
+    locations: c.locations.nodes.map((l: any) => {
+      const cats = l.catalogs.nodes; const t = cats.map((x: any) => byCat.get(x.id)).find(Boolean) as any;
+      return { id: l.id, name: l.name, city: [l.shippingAddress?.city, l.shippingAddress?.zoneCode].filter(Boolean).join(", "),
+        tier: t ? t.key : null, other_catalogs: cats.filter((x: any) => !byCat.has(x.id)),
+        terms: l.buyerExperienceConfiguration?.paymentTermsTemplate || null, draft_checkout: !!l.buyerExperienceConfiguration?.checkoutToDraft,
+        tax_exempt: !!l.taxSettings?.taxExempt || (l.taxSettings?.taxExemptions || []).length > 0, tax_exemptions: l.taxSettings?.taxExemptions || [],
+        tax_id: l.taxSettings?.taxRegistrationId || null };
+    }),
+  }));
+  const terms = (await gql(`{ paymentTermsTemplates(paymentTermsType: NET) { id name dueInDays } }`)).paymentTermsTemplates;
+  return { ok: true, companies: out, tiers: tierList.map((t: any) => ({ key: t.key, label: t.label, catalog_id: t.catalog_id })), terms };
+}
+
+async function accountSet(b: any, who: string) {
+  if (!b.company_id || !b.location_id) throw new Error("Pick a company location.");
+  const { data: tg } = await admin.rpc("jt_wholesale_get", { p_id: "00000000-0000-0000-0000-000000000000" });
+  const tiers = (tg?.tiers || []).filter((t: any) => t.active);
+  const done: string[] = [];
+  if ("tier_key" in b) {
+    const want = tiers.find((t: any) => t.key === b.tier_key) || null;
+    if (b.tier_key && !want) throw new Error("Unknown tier.");
+    const cur = await gql(`query($l: ID!) { companyLocation(id: $l) { catalogs(first: 20) { nodes { id } } } }`, { l: b.location_id });
+    const on = new Set(cur.companyLocation.catalogs.nodes.map((x: any) => x.id));
+    for (const t of tiers) if (on.has(t.catalog_id) && t.key !== want?.key) {
+      const r = await gql(`mutation($c: ID!, $l: [ID!]!) { catalogContextUpdate(catalogId: $c, contextsToRemove: {companyLocationIds: $l}) { userErrors { message } } }`, { c: t.catalog_id, l: [b.location_id] });
+      uerr(r.catalogContextUpdate, `Taking it off ${t.label}`); done.push(`off ${t.label}`);
+    }
+    if (want && !on.has(want.catalog_id)) {
+      const r = await gql(`mutation($c: ID!, $l: [ID!]!) { catalogContextUpdate(catalogId: $c, contextsToAdd: {companyLocationIds: $l}) { userErrors { message } } }`, { c: want.catalog_id, l: [b.location_id] });
+      uerr(r.catalogContextUpdate, `Adding ${want.label}`); done.push(`on ${want.label}`);
+    }
+    for (const cid of (b.remove_catalog_ids || [])) {
+      if (!on.has(cid) || tiers.some((t: any) => t.catalog_id === cid)) continue;
+      const r = await gql(`mutation($c: ID!, $l: [ID!]!) { catalogContextUpdate(catalogId: $c, contextsToRemove: {companyLocationIds: $l}) { userErrors { message } } }`, { c: cid, l: [b.location_id] });
+      uerr(r.catalogContextUpdate, "Taking it off its own catalog"); done.push("off its own catalog");
+    }
+    const m = want
+      ? await gql(`mutation($m: [MetafieldsSetInput!]!) { metafieldsSet(metafields: $m) { userErrors { message } } }`, { m: [{ ownerId: b.company_id, namespace: "custom", key: "wholesale_tier", type: "single_line_text_field", value: want.key }] })
+      : null;
+    if (m) uerr(m.metafieldsSet, "Saving the tier on the company");
+  }
+  if ("terms_days" in b) {
+    let tid: string | null = null;
+    const days = Number(b.terms_days) || 0;
+    if (days > 0) {
+      const d = await gql(`{ paymentTermsTemplates(paymentTermsType: NET) { id dueInDays } }`);
+      tid = d.paymentTermsTemplates.find((t: any) => t.dueInDays === days)?.id || null;
+      if (!tid) throw new Error(`Shopify has no Net ${days} terms.`);
+    }
+    const r = await gql(`mutation($l: ID!, $i: CompanyLocationUpdateInput!) { companyLocationUpdate(companyLocationId: $l, input: $i) { userErrors { message } } }`,
+      { l: b.location_id, i: { buyerExperienceConfiguration: { paymentTermsTemplateId: tid } } });
+    uerr(r.companyLocationUpdate, "Changing the payment terms"); done.push(days ? `Net ${days}` : "prepay");
+  }
+  if ("credit_limit" in b) {
+    const lim = Number(String(b.credit_limit ?? "").replace(/[$,\s]/g, ""));
+    if (lim > 0) {
+      const r = await gql(`mutation($m: [MetafieldsSetInput!]!) { metafieldsSet(metafields: $m) { userErrors { message } } }`,
+        { m: [{ ownerId: b.company_id, namespace: "custom", key: "credit_limit", type: "money", value: JSON.stringify({ amount: lim.toFixed(2), currency_code: "USD" }) }] });
+      uerr(r.metafieldsSet, "Saving the credit limit"); done.push(`credit $${lim.toFixed(0)}`);
+    } else {
+      const r = await gql(`mutation($m: [MetafieldIdentifierInput!]!) { metafieldsDelete(metafields: $m) { userErrors { message } } }`,
+        { m: [{ ownerId: b.company_id, namespace: "custom", key: "credit_limit" }] });
+      uerr(r.metafieldsDelete, "Clearing the credit limit"); done.push("no credit limit");
+    }
+  }
+  console.log(`account_set by ${who}: ${b.company_id} ${b.location_id} ${done.join(", ")}`);
+  return { ok: true, done };
+}
+
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
   if (req.method !== "POST") return json({ ok: false, error: "POST only" }, 405);
@@ -244,6 +353,8 @@ Deno.serve(async (req) => {
       return json({ ok: true, templates: d.paymentTermsTemplates });
     }
     if (b.action === "approve") return json(await approve(b, who));
+    if (b.action === "accounts") return json(await accounts());
+    if (b.action === "account_set") return json(await accountSet(b, who));
     if (b.action === "decline") {
       await set(b.id, { status: "declined", review_notes: b.reason ?? undefined, reviewed_by: who });
       return json({ ok: true });

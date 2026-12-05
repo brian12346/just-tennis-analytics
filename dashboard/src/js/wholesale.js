@@ -4,6 +4,8 @@
 // permit, and the approve form (tier, credit limit, terms, tax-exempt). Approve sets the buyer up in Shopify in one go:
 // company + contact + location (tax exemption, Net 30), the tier's catalog, tier/credit metafields, contact role, and
 // Shopify's welcome email with the login link. The tab button shows how many applications are new.
+// Accounts (Dec 5): every B2B company in Shopify, live — tier (which tier catalog each location is on), its own catalog
+// if it has one, terms, credit limit, open balance, tax; change tier / terms / credit limit per location and Save.
 (() => {
   const $ = (id) => document.getElementById(id);
   if (!$("tab-wholesale")) return;
@@ -14,7 +16,7 @@
   const msg = (e) => (JT.message ? JT.message(e) : (e && e.message) || String(e));
   const ADMIN = "https://admin.shopify.com/store/justtennis-822";
   const STATUS = { new: "New", reviewing: "Reviewing", approved: "Approved", declined: "Declined" };
-  const S = { rows: null, tiers: [], err: null, view: "open", open: null, busy: "", note: "" };
+  const S = { rows: null, tiers: [], err: null, view: "open", open: null, busy: "", note: "", acc: null, accErr: null, accLoading: false };
 
   // the edge function: directly on the web, through SQL + pg_net in Claude (answer in jt.qbo_result)
   async function call(body) {
@@ -71,6 +73,7 @@
     $("ws-sum").textContent = rows.length ? `${counts.new} new · ${counts.reviewing} reviewing · ${counts.approved} approved · ${counts.declined} declined` : "";
     document.querySelectorAll("#ws-view button").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.wsView === S.view)));
     const note = $("ws-note"); note.hidden = !(S.err || S.note); note.className = "note " + (S.err ? "bad" : "info"); note.textContent = S.err || S.note;
+    if (S.view === "accounts") { host.innerHTML = accountsHtml(); return; }
     if (S.rows == null) { host.innerHTML = `<p class="skel">Loading applications…</p>`; return; }
     const list = rows.filter(r => S.view === "all" ? true : S.view === "open" ? (r.status === "new" || r.status === "reviewing") : r.status === S.view);
     if (!list.length) { host.innerHTML = `<div class="empty-state"><h3>${S.view === "open" ? "No applications waiting" : "Nothing here"}</h3><p>Applications from justtennis.com/pages/wholesale show up here. The tab shows how many are new.</p></div>`; return; }
@@ -117,6 +120,65 @@
     </div>`;
   }
 
+
+  // ---------- Accounts: every B2B company in Shopify (also the ones set up there by hand), live from Shopify
+  const TERMS = [[0, "Prepay (card at checkout)"], [7, "Net 7"], [15, "Net 15"], [30, "Net 30"], [45, "Net 45"], [60, "Net 60"]];
+  async function loadAccounts() {
+    S.accLoading = true; S.accErr = null; render();
+    try { const out = await call({ action: "accounts" }); if (!out || out.ok === false) throw { message: (out && out.error) || "Couldn't read the companies from Shopify." }; S.acc = out; }
+    catch (e) { S.accErr = msg(e); }
+    S.accLoading = false; render();
+  }
+  function accountsHtml() {
+    if (S.accErr) return `<div class="note bad">${esc(S.accErr)}</div><button class="mini" type="button" data-ws-accload>Try again</button>`;
+    if (!S.acc) return `<p class="skel">${S.accLoading ? "Reading the companies from Shopify…" : ""}</p>`;
+    const tiers = S.acc.tiers || [], cos = S.acc.companies || [];
+    const tierLabel = (k) => (tiers.find(t => t.key === k) || {}).label || k;
+    const appBy = new Map((S.rows || []).filter(r => r.company).map(r => [r.company, r]));
+    const rows = [];
+    for (const c of cos) c.locations.forEach((l, i) => rows.push({ c, l, first: i === 0, n: c.locations.length }));
+    const onTier = rows.filter(x => x.l.tier).length;
+    return `<p class="small muted">${cos.length} companies in Shopify · ${onTier} location${onTier === 1 ? "" : "s"} on a wholesale tier · live from Shopify${S.accLoading ? " · refreshing…" : ""}.
+        A location can be on one tier; "own catalog" is a price list made for that company in Shopify — if it stays on both, the buyer gets the lower price.</p>
+      <div class="tbl-wrap tall"><table><thead><tr><th class="l">Company</th><th class="l">Location</th><th class="l">Tier</th><th class="l">Terms</th><th>Credit limit</th><th>Open balance</th><th class="l">Tax</th><th>Spent</th><th></th></tr></thead><tbody>${rows.map(({ c, l, first, n }) => {
+        const key = esc(l.id), app = appBy.get(c.id), curDays = l.terms && l.terms.dueInDays != null ? l.terms.dueInDays : (l.terms ? -1 : 0);
+        const termOpts = (curDays === -1 ? `<option value="keep" selected>${esc(l.terms.name)}</option>` : "") + TERMS.map(([d, t]) => `<option value="${d}"${curDays === d ? " selected" : ""}>${t}</option>`).join("");
+        const over = c.credit_limit && c.open > c.credit_limit;
+        return `<tr data-ws-loc="${key}" data-ws-co="${esc(c.id)}">
+          <td class="l">${first ? `<b><a class="olink" href="${ADMIN}/companies/${esc(String(c.id).split("/").pop())}" target="_blank" rel="noopener">${esc(c.name)}</a></b>
+            <div class="meta small muted">${esc(c.contact)}${c.email ? ` · <a class="olink" href="mailto:${esc(c.email)}">${esc(c.email)}</a>` : ""}${app ? " · applied here" : ""}</div>` : `<span class="small muted">″</span>`}</td>
+          <td class="l">${esc(l.name)}${l.city ? `<div class="meta small muted">${esc(l.city)}</div>` : ""}</td>
+          <td class="l"><select class="inp" data-f="tier"><option value=""${l.tier ? "" : " selected"}>None (retail${l.other_catalogs.length ? " / own catalog" : ""})</option>${tiers.map(t => `<option value="${esc(t.key)}"${l.tier === t.key ? " selected" : ""}>${esc(t.label)}</option>`).join("")}</select>
+            ${l.other_catalogs.length ? `<div class="meta small">${l.other_catalogs.map(x => `<label class="inline"><input type="checkbox" data-f="rmcat" value="${esc(x.id)}"> take off own catalog “${esc(x.title)}”</label>`).join("<br>")}</div>` : ""}</td>
+          <td class="l"><select class="inp" data-f="terms">${termOpts}</select>${l.draft_checkout ? `<div class="meta small muted">orders go to draft for review</div>` : ""}</td>
+          <td>${first ? `<input class="inp num" data-f="credit" inputmode="decimal" value="${c.credit_limit != null ? esc(String(Math.round(c.credit_limit))) : ""}" placeholder="none">` : ""}</td>
+          <td>${first ? `<span class="${over ? "neg" : ""}" title="${esc(c.open_orders.join(", "))}">${c.open ? money(c.open) : "—"}</span>${over ? `<div class="meta small neg">over limit</div>` : ""}` : ""}</td>
+          <td class="l">${l.tax_exempt ? `<span class="pill ok">Exempt</span>` : `<span class="small muted">Taxed</span>`}${l.tax_id ? `<div class="meta small muted">${esc(l.tax_id)}</div>` : ""}</td>
+          <td>${first ? money(c.spent) + `<div class="meta small muted">${c.orders} order${c.orders === 1 ? "" : "s"}</div>` : ""}</td>
+          <td><button class="mini primary" type="button" data-ws-accsave="${key}"${S.busy ? " disabled" : ""}>${S.busy === "acc:" + l.id ? "Saving…" : "Save"}</button></td></tr>`;
+      }).join("")}</tbody></table></div>`;
+  }
+  async function saveAccount(locId) {
+    const tr = document.querySelector(`tr[data-ws-loc="${CSS.escape(locId)}"]`); if (!tr || S.busy) return;
+    const co = (S.acc.companies || []).find(c => c.id === tr.dataset.wsCo), loc = co && co.locations.find(l => l.id === locId); if (!loc) return;
+    const body = { action: "account_set", company_id: co.id, location_id: locId };
+    const tier = tr.querySelector('[data-f="tier"]').value, terms = tr.querySelector('[data-f="terms"]').value;
+    const rm = [...tr.querySelectorAll('[data-f="rmcat"]:checked')].map(x => x.value);
+    if (tier !== (loc.tier || "") || rm.length) { body.tier_key = tier; if (rm.length) body.remove_catalog_ids = rm; }
+    const curDays = loc.terms && loc.terms.dueInDays != null ? loc.terms.dueInDays : (loc.terms ? -1 : 0);
+    if (terms !== "keep" && Number(terms) !== curDays) body.terms_days = Number(terms);
+    const cr = tr.querySelector('[data-f="credit"]');
+    if (cr) { const v = cr.value.replace(/[$,\s]/g, ""); const cur = co.credit_limit != null ? String(Math.round(co.credit_limit)) : ""; if (v !== cur) body.credit_limit = v; }
+    if (Object.keys(body).length === 3) { S.note = "Nothing changed."; render(); return; }
+    const what = [("tier_key" in body) && `tier → ${body.tier_key ? (S.acc.tiers.find(t => t.key === body.tier_key) || {}).label : "none"}`, rm.length && "off its own catalog",
+      ("terms_days" in body) && (body.terms_days ? `Net ${body.terms_days}` : "prepay"), ("credit_limit" in body) && (body.credit_limit ? `credit ${money(body.credit_limit)}` : "no credit limit")].filter(Boolean).join(", ");
+    if (!confirm(`${co.name} — ${loc.name}: ${what}?\n\nThis changes the account in Shopify; their next order uses it.`)) return;
+    S.busy = "acc:" + locId; render();
+    try { const out = await call(body); if (!out || out.ok === false) throw { message: (out && out.error) || "Save failed." }; S.note = `${co.name}: ${(out.done || []).join(", ") || "saved"}.`; }
+    catch (e) { S.err = msg(e); render(); S.err = null; S.busy = ""; return; }
+    S.busy = ""; await loadAccounts();
+  }
+
   const form = () => ({ tier_key: $("ws-tier")?.value, credit_limit_approved: ($("ws-credit")?.value || "").replace(/[$,\s]/g, ""), terms_approved: $("ws-terms")?.value,
     permit_verified: !!$("ws-permit")?.checked, tax_exempt: !!$("ws-tax")?.checked, review_notes: $("ws-notes")?.value || "" });
   async function act(kind, id) {
@@ -151,10 +213,12 @@
   }
 
   $("tab-wholesale").addEventListener("click", (e) => {
-    const v = e.target.closest("[data-ws-view]"); if (v) { S.view = v.dataset.wsView; S.open = null; render(); return; }
+    const v = e.target.closest("[data-ws-view]"); if (v) { S.view = v.dataset.wsView; S.open = null; S.note = ""; if (S.view === "accounts" && !S.acc && !S.accLoading) loadAccounts(); else render(); return; }
+    const as = e.target.closest("[data-ws-accsave]"); if (as) { saveAccount(as.dataset.wsAccsave); return; }
+    if (e.target.closest("[data-ws-accload]")) { loadAccounts(); return; }
     const c = e.target.closest("[data-ws-cert]"); if (c) { openCert(c.dataset.wsCert); return; }
     const a = e.target.closest("[data-ws-act]"); if (a) { act(a.dataset.wsAct, S.open); return; }
-    if (e.target.closest("[data-ws-refresh]")) { S.note = ""; load(true); return; }
+    if (e.target.closest("[data-ws-refresh]")) { S.note = ""; if (S.view === "accounts") loadAccounts(); load(true); return; }
     const row = e.target.closest("[data-ws-open]"); if (row && !e.target.closest("a,button,input,select,textarea")) { S.open = S.open === row.dataset.wsOpen ? null : row.dataset.wsOpen; render(); }
   });
   window.wsShow = () => { if (S.rows == null) load(false); else render(); };
