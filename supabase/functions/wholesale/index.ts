@@ -1,0 +1,255 @@
+// Wholesale applications and approvals (migrations 228–229, hand-off claude/seller-sage-wholesale-handoff.md §4–5).
+//
+// Public (no sign-in), from justtennis.com/pages/wholesale:
+//   POST multipart/form-data: the form fields (names below), `cert` (resale certificate, PDF/JPG/PNG ≤ 10 MB),
+//   `cf-turnstile-response` (Cloudflare Turnstile token), `company_website` (hidden spam trap: must be empty),
+//   `agree` = "true". Addresses as ship_address1, ship_city, ship_state, ship_zip (and bill_… when different).
+//   -> {ok: true, id} | {ok: false, error}
+//
+// Signed in (app user JWT, or SQL via jt.wholesale_call with x-jt-key), JSON {action, ...}:
+//   cert    {id}                                 -> {url}  signed link to the certificate (10 minutes)
+//   save    {id, status?, tier_key?, credit_limit_approved?, terms_approved?, permit_verified?, review_notes?}
+//   terms                                        -> {templates: [{id, name, dueInDays}]}
+//   approve {id, tier_key, credit_limit_approved, terms_approved: "prepay"|"net30", tax_exempt}
+//           -> creates the Shopify company (contact + location, tax exemption, Net 30), puts the location on the tier's
+//              catalog, company metafields, contact role, welcome email; saves the ids; status approved.
+//              Re-running after a failure picks up where it stopped (ids saved as they are made).
+//   decline {id, reason?}
+import { createClient } from "jsr:@supabase/supabase-js@2";
+
+const CORS = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-jt-key", "Access-Control-Allow-Methods": "POST, OPTIONS" };
+const json = (b: unknown, status = 200) => new Response(JSON.stringify(b), { status, headers: { ...CORS, "Content-Type": "application/json" } });
+const admin = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, { auth: { persistSession: false } });
+const VERSION = "2026-07";
+const BUCKET = "wholesale-certs";
+const RESELLER_STATES = new Set("AK AL AR AZ CA CO CT DC DE FL GA HI IA ID IL IN KS KY LA MA MD ME MI MN MO MS MT NC ND NE NH NJ NM NV NY OH OK OR PA RI SC SD TN TX UT VA VT WA WI WV WY".split(" "));
+
+let credsCache: Record<string, string> | null = null;
+async function creds(): Promise<Record<string, string>> {
+  if (credsCache) return credsCache;
+  const { data, error } = await admin.rpc("jt_wholesale_creds");
+  if (error) throw new Error("credentials: " + error.message);
+  credsCache = data || {};
+  return credsCache!;
+}
+
+async function caller(req: Request): Promise<string | null> {
+  const c = await creds();
+  const k = req.headers.get("x-jt-key");
+  if (k && c.jt_fn_key && k === c.jt_fn_key) return "Claude dashboard";
+  const jwt = (req.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "");
+  if (!jwt) return null;
+  const { data } = await admin.auth.getUser(jwt);
+  if (!data?.user) return null;
+  const { data: ok } = await admin.rpc("jt_qbo_allowed", { uid: data.user.id });
+  return ok ? (data.user.email || "app user") : null;
+}
+
+// ---------- Shopify (Just Tennis, same app credentials as `ship`)
+let tok: { t: string; exp: number; shop: string } | null = null;
+async function shopToken() {
+  if (tok && Date.now() < tok.exp - 300000) return tok;
+  const c = await creds();
+  const shop = String(c.shopify_jt_shop || "").replace(/^https?:\/\//, "").replace(/\.myshopify\.com.*$/, "").replace(/\/$/, "");
+  if (!shop || !c.shopify_jt_client_id || !c.shopify_jt_client_secret) throw new Error("Just Tennis Shopify credentials are missing in Vault.");
+  const r = await fetch(`https://${shop}.myshopify.com/admin/oauth/access_token`, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ grant_type: "client_credentials", client_id: c.shopify_jt_client_id, client_secret: c.shopify_jt_client_secret }) });
+  if (!r.ok) throw new Error(`Shopify sign-in failed (${r.status})`);
+  const b = await r.json();
+  tok = { t: b.access_token, exp: Date.now() + Number(b.expires_in || 86399) * 1000, shop };
+  return tok;
+}
+async function gql(query: string, variables: Record<string, unknown> = {}) {
+  const { t, shop } = await shopToken();
+  const r = await fetch(`https://${shop}.myshopify.com/admin/api/${VERSION}/graphql.json`, { method: "POST",
+    headers: { "Content-Type": "application/json", "X-Shopify-Access-Token": t }, body: JSON.stringify({ query, variables }) });
+  const b = await r.json().catch(() => ({}));
+  if (!r.ok || b.errors) {
+    const m = (b.errors && (b.errors[0]?.message || JSON.stringify(b.errors))) || `Shopify error (${r.status})`;
+    throw new Error(/access denied|scope/i.test(m) ? m + " — the Just Tennis Analytics app needs write_companies and payment terms access (Dev Dashboard)." : m);
+  }
+  return b.data;
+}
+const uerr = (p: any, what: string) => { const e = p?.userErrors || []; if (e.length) throw new Error(`${what}: ${e.map((x: any) => x.message).join("; ")}`); };
+
+// ---------- public application
+const s = (f: FormData, k: string, max = 200) => String(f.get(k) ?? "").trim().slice(0, max);
+function addr(f: FormData, pre: string) {
+  const a = { address1: s(f, pre + "address1"), address2: s(f, pre + "address2"), city: s(f, pre + "city", 80), state: s(f, pre + "state", 40).toUpperCase(),
+    zip: s(f, pre + "zip", 20), country: (s(f, pre + "country", 2) || "US").toUpperCase() };
+  return a.address1 ? a : null;
+}
+async function apply(req: Request) {
+  const f = await req.formData().catch(() => null);
+  if (!f) return json({ ok: false, error: "Send the form as multipart/form-data." }, 400);
+  if (s(f, "company_website")) return json({ ok: true, id: null });                 // the hidden spam trap was filled: look fine, keep nothing
+  const ip = (req.headers.get("cf-connecting-ip") || (req.headers.get("x-forwarded-for") || "").split(",")[0] || "").trim();
+  const c = await creds();
+  if (!c.turnstile_secret) return json({ ok: false, error: "Applications aren't open yet. Please call us." }, 503);
+  const tv = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", { method: "POST",
+    body: new URLSearchParams({ secret: c.turnstile_secret, response: s(f, "cf-turnstile-response", 4000), remoteip: ip }) }).then(r => r.json()).catch(() => ({}));
+  if (!tv.success) return json({ ok: false, error: "Please complete the \"I'm human\" check and send it again." }, 400);
+
+  const need: Record<string, string> = { business_name: "business name", contact_name: "your name", email: "email", phone: "phone",
+    permit_number: "seller's permit number", signed_name: "typed signature" };
+  for (const [k, label] of Object.entries(need)) if (!s(f, k)) return json({ ok: false, error: `Please fill in the ${label}.` }, 400);
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(s(f, "email"))) return json({ ok: false, error: "Please check the email address." }, 400);
+  if (s(f, "agree") !== "true") return json({ ok: false, error: "Please accept the wholesale agreement." }, 400);
+  const ship = addr(f, "ship_");
+  if (!ship) return json({ ok: false, error: "Please fill in the shipping address." }, 400);
+  const cert = f.get("cert");
+  if (!(cert instanceof File) || !cert.size) return json({ ok: false, error: "Please attach your resale certificate." }, 400);
+  if (cert.size > 10 * 1024 * 1024 || !/^(application\/pdf|image\/jpeg|image\/png)$/.test(cert.type)) return json({ ok: false, error: "The certificate must be a PDF, JPG or PNG under 10 MB." }, 400);
+
+  let refs: unknown = null; try { refs = JSON.parse(s(f, "trade_references", 4000) || "null"); } catch (_) { refs = s(f, "trade_references", 2000) || null; }
+  const cats = f.getAll("opening_order_categories").map(x => String(x).slice(0, 60)).slice(0, 20);
+  const { data: id, error } = await admin.rpc("jt_wholesale_apply", { p: {
+    business_name: s(f, "business_name"), dba: s(f, "dba"), business_type: s(f, "business_type", 60), ein: s(f, "ein", 20), website: s(f, "website"),
+    ship_to: ship, bill_to: addr(f, "bill_") || ship, contact_name: s(f, "contact_name"), contact_title: s(f, "contact_title"),
+    email: s(f, "email"), phone: s(f, "phone", 40), permit_number: s(f, "permit_number", 40), permit_state: s(f, "permit_state", 2) || ship.state,
+    own_use_items: s(f, "own_use_items") === "true", opening_order_amount: s(f, "opening_order_amount", 20).replace(/[$,]/g, ""),
+    opening_order_categories: cats, first_order_date: s(f, "first_order_date", 10), credit_limit_requested: s(f, "credit_limit_requested", 20).replace(/[$,]/g, ""),
+    terms_requested: s(f, "terms_requested") === "net30" ? "net30" : "prepay", trade_references: refs, personal_guarantee: s(f, "personal_guarantee") === "true",
+    agreement_version: s(f, "agreement_version", 20) || "1.0", signed_name: s(f, "signed_name"), signed_title: s(f, "signed_title"),
+    signed_ip: ip, user_agent: req.headers.get("user-agent") || "" } });
+  if (error) return json({ ok: false, error: /too_many/.test(error.message) ? "We've already received several applications from here — we'll be in touch." : "Something went wrong saving it. Please try again." }, error && /too_many/.test(error.message) ? 429 : 500);
+
+  const ext = cert.type === "application/pdf" ? "pdf" : cert.type === "image/png" ? "png" : "jpg";
+  const path = `applications/${id}/resale-certificate.${ext}`;
+  const up = await admin.storage.from(BUCKET).upload(path, cert, { contentType: cert.type, upsert: true });
+  if (!up.error) await admin.rpc("jt_wholesale_set", { p_id: id, p: { resale_cert_path: path } });
+  return json({ ok: true, id });
+}
+
+// ---------- approve
+async function getBoth(id: string): Promise<{ app: any; tiers: any[] }> {
+  const { data, error } = await admin.rpc("jt_wholesale_get", { p_id: id });
+  if (error) throw new Error(error.message);
+  if (!data?.app) throw new Error("No such application.");
+  return { app: data.app, tiers: data.tiers || [] };
+}
+const getApp = async (id: string) => (await getBoth(id)).app;
+const set = async (id: string, p: Record<string, unknown>) => { const { error } = await admin.rpc("jt_wholesale_set", { p_id: id, p }); if (error) throw new Error(error.message); };
+const caddr = (a: any, name: string) => a && ({ address1: a.address1, address2: a.address2 || undefined, city: a.city, zoneCode: a.state || undefined,
+  zip: a.zip, countryCode: a.country || "US", recipient: name || undefined });
+
+async function approve(b: any, who: string) {
+  const { app: a, tiers } = await getBoth(b.id);
+  if (a.status === "approved" && a.shopify_company_id && a.shopify_contact_id) return { ok: true, already: true, company_id: a.shopify_company_id };
+  const tier = tiers.find((t: any) => t.key === b.tier_key && t.active);
+  if (!tier) throw new Error("Pick a tier.");
+  const net30 = b.terms_approved === "net30";
+  await set(a.id, { tier_key: tier.key, credit_limit_approved: b.credit_limit_approved ?? "", terms_approved: net30 ? "net30" : "prepay",
+    permit_verified: !!b.permit_verified, review_notes: b.review_notes ?? a.review_notes ?? "", reviewed_by: who });
+
+  let termsId: string | undefined;
+  if (net30) {
+    const d = await gql(`{ paymentTermsTemplates(paymentTermsType: NET) { id dueInDays } }`);
+    termsId = d.paymentTermsTemplates.find((t: any) => t.dueInDays === 30)?.id;
+    if (!termsId) throw new Error("Shopify has no Net 30 payment terms template.");
+  }
+  const [first, ...rest] = String(a.contact_name || "").trim().split(/\s+/);
+  const st = String(a.permit_state || a.ship_to?.state || "").toUpperCase();
+  const taxExempt = b.tax_exempt !== false;
+  let companyId = a.shopify_company_id, locationId = a.shopify_location_id, contactId = a.shopify_contact_id;
+
+  // 1. company + location (+ contact when the email isn't a customer yet)
+  if (!companyId) {
+    const cu = await gql(`query($q: String!) { customers(first: 1, query: $q) { nodes { id } } }`, { q: `email:${a.email}` });
+    const existing = cu.customers.nodes[0]?.id;
+    const input: any = {
+      company: { name: a.business_name, externalId: a.id, note: [a.dba && `DBA ${a.dba}`, `Wholesale application ${a.id}`, `Agreement v${a.agreement_version || "?"} signed ${a.signed_at || ""}`].filter(Boolean).join(" · ") },
+      companyLocation: { name: a.dba || a.business_name, phone: a.phone || undefined, externalId: a.id,
+        shippingAddress: caddr(a.ship_to, a.contact_name), billingAddress: caddr(a.bill_to || a.ship_to, a.contact_name),
+        buyerExperienceConfiguration: { checkoutToDraft: false, editableShippingAddress: false, ...(termsId ? { paymentTermsTemplateId: termsId } : {}) },
+        taxRegistrationId: a.permit_number || undefined,
+        ...(taxExempt ? (RESELLER_STATES.has(st) ? { taxExemptions: [`US_${st}_RESELLER_EXEMPTION`] } : { taxExempt: true }) : {}) },
+    };
+    if (!existing) input.companyContact = { firstName: first || a.contact_name, lastName: rest.join(" ") || undefined, email: a.email, phone: a.phone || undefined, title: a.contact_title || undefined };
+    const d = await gql(`mutation($i: CompanyCreateInput!) { companyCreate(input: $i) { company { id mainContact { id } locations(first: 1) { nodes { id } } } userErrors { field message } } }`, { i: input });
+    uerr(d.companyCreate, "Creating the company");
+    const co = d.companyCreate.company;
+    companyId = co.id; locationId = co.locations.nodes[0]?.id; contactId = co.mainContact?.id;
+    await set(a.id, { shopify_company_id: companyId, shopify_location_id: locationId, ...(contactId ? { shopify_contact_id: contactId } : {}) });
+    if (!contactId && existing) {
+      const d2 = await gql(`mutation($c: ID!, $u: ID!) { companyAssignCustomerAsContact(companyId: $c, customerId: $u) { companyContact { id } userErrors { message } } }`, { c: companyId, u: existing });
+      uerr(d2.companyAssignCustomerAsContact, "Adding the existing customer as the contact");
+      contactId = d2.companyAssignCustomerAsContact.companyContact.id;
+      const d3 = await gql(`mutation($c: ID!, $k: ID!) { companyAssignMainContact(companyId: $c, companyContactId: $k) { userErrors { message } } }`, { c: companyId, k: contactId });
+      uerr(d3.companyAssignMainContact, "Making them the main contact");
+      await set(a.id, { shopify_contact_id: contactId });
+    }
+  }
+  if (!locationId) {
+    const d = await gql(`query($c: ID!) { company(id: $c) { locations(first: 1) { nodes { id } } mainContact { id } } }`, { c: companyId });
+    locationId = d.company.locations.nodes[0]?.id; contactId = contactId || d.company.mainContact?.id;
+    await set(a.id, { shopify_location_id: locationId, shopify_contact_id: contactId });
+  }
+
+  // 2. the tier's catalog (skips if already on it)
+  const cat = await gql(`mutation($c: ID!, $l: [ID!]!) { catalogContextUpdate(catalogId: $c, contextsToAdd: {companyLocationIds: $l}) { userErrors { message code } } }`, { c: tier.catalog_id, l: [locationId] });
+  const ce = (cat.catalogContextUpdate.userErrors || []).filter((e: any) => !/already/i.test(e.message));
+  if (ce.length) throw new Error("Adding the tier catalog: " + ce.map((e: any) => e.message).join("; "));
+
+  // 3. company metafields
+  const mf: any[] = [{ ownerId: companyId, namespace: "custom", key: "wholesale_tier", type: "single_line_text_field", value: tier.key },
+    { ownerId: companyId, namespace: "custom", key: "agreement_version", type: "single_line_text_field", value: String(a.agreement_version || "1.0") }];
+  const lim = Number(b.credit_limit_approved);
+  if (lim > 0) mf.push({ ownerId: companyId, namespace: "custom", key: "credit_limit", type: "money", value: JSON.stringify({ amount: lim.toFixed(2), currency_code: "USD" }) });
+  const m = await gql(`mutation($m: [MetafieldsSetInput!]!) { metafieldsSet(metafields: $m) { userErrors { message } } }`, { m: mf });
+  uerr(m.metafieldsSet, "Saving the tier and credit limit on the company");
+
+  // 4. contact role on the location (location admin: they're the owner)
+  const r = await gql(`query($c: ID!) { company(id: $c) { contactRoles(first: 10) { nodes { id name } } } }`, { c: companyId });
+  const roles = r.company.contactRoles.nodes;
+  const role = roles.find((x: any) => /admin/i.test(x.name)) || roles.find((x: any) => /order/i.test(x.name)) || roles[0];
+  if (role) {
+    const ra = await gql(`mutation($k: ID!, $r: ID!, $l: ID!) { companyContactAssignRole(companyContactId: $k, companyContactRoleId: $r, companyLocationId: $l) { userErrors { message } } }`, { k: contactId, r: role.id, l: locationId });
+    const re = (ra.companyContactAssignRole.userErrors || []).filter((e: any) => !/already/i.test(e.message));
+    if (re.length) throw new Error("Giving the contact a role: " + re.map((e: any) => e.message).join("; "));
+  }
+
+  // 5. welcome email (Shopify sends the login link)
+  const w = await gql(`mutation($k: ID!) { companyContactSendWelcomeEmail(companyContactId: $k) { userErrors { message } } }`, { k: contactId });
+  uerr(w.companyContactSendWelcomeEmail, "Sending the welcome email");
+
+  await set(a.id, { status: "approved", reviewed_by: who });
+  return { ok: true, company_id: companyId, location_id: locationId, contact_id: contactId, tier: tier.key, role: role?.name || null };
+}
+
+Deno.serve(async (req) => {
+  if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
+  if (req.method !== "POST") return json({ ok: false, error: "POST only" }, 405);
+  try {
+    if ((req.headers.get("content-type") || "").includes("multipart/form-data")) return await apply(req);
+    const b = await req.json().catch(() => ({}));
+    const who = await caller(req);
+    if (!who) return json({ ok: false, error: "Not signed in." }, 401);
+    if (b.action === "cert") {
+      const a = await getApp(b.id);
+      if (!a.resale_cert_path) return json({ ok: false, error: "No certificate on file." });
+      const { data, error } = await admin.storage.from(BUCKET).createSignedUrl(a.resale_cert_path, 600);
+      if (error) throw new Error(error.message);
+      return json({ ok: true, url: data.signedUrl, path: a.resale_cert_path });
+    }
+    if (b.action === "save") {
+      const p: Record<string, unknown> = { reviewed_by: who };
+      for (const k of ["status", "tier_key", "credit_limit_approved", "terms_approved", "permit_verified", "review_notes"]) if (k in b) p[k] = b[k];
+      if (p.status && !["new", "reviewing", "approved", "declined"].includes(String(p.status))) throw new Error("Unknown status.");
+      await set(b.id, p);
+      return json({ ok: true });
+    }
+    if (b.action === "terms") {
+      const d = await gql(`{ paymentTermsTemplates { id name dueInDays paymentTermsType } }`);
+      return json({ ok: true, templates: d.paymentTermsTemplates });
+    }
+    if (b.action === "approve") return json(await approve(b, who));
+    if (b.action === "decline") {
+      await set(b.id, { status: "declined", review_notes: b.reason ?? undefined, reviewed_by: who });
+      return json({ ok: true });
+    }
+    return json({ ok: false, error: "Unknown action." }, 400);
+  } catch (e) {
+    return json({ ok: false, error: String((e as Error)?.message || e) }, 200);
+  }
+});

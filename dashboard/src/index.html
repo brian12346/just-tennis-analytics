@@ -50,6 +50,7 @@
     <button role="tab" data-tab="amazon" data-group="sales" aria-selected="false">Amazon</button>
     <button role="tab" data-tab="ads" data-group="sales" aria-selected="false">Ads</button>
     <button role="tab" data-tab="pricematch" data-group="sales" aria-selected="false">Price match</button>
+    <button role="tab" data-tab="wholesale" data-group="sales" aria-selected="false">Wholesale</button>
     <button role="tab" data-tab="active" data-group="inventory" aria-selected="false" hidden>Products</button>
     <button role="tab" data-tab="costs" data-group="inventory" aria-selected="false" hidden>Value</button>
     <button role="tab" data-tab="fba" data-group="inventory" aria-selected="false" hidden>Amazon FBA &amp; AWD</button>
@@ -443,6 +444,15 @@
       <section class="panel lb-right" id="lb-pack"></section>
     </div>
     <section class="panel" id="lb-recent-panel" hidden><div class="panel-head"><h2>Labels bought here</h2><span class="muted small">last 3 days · costs show in profit once Shopify reports them</span></div><div class="tbl-wrap" id="lb-recent"></div></section>
+  </div>
+  <div id="tab-wholesale" hidden>
+    <header class="top po-hdr">
+      <div class="title"><span class="eyebrow">justtennis.com/pages/wholesale</span><h1>Wholesale</h1><span class="status" id="ws-sum"></span></div>
+      <div class="controls"><div class="seg" id="ws-view" role="group" aria-label="Show"><button type="button" data-ws-view="open" aria-pressed="true">To review</button><button type="button" data-ws-view="approved" aria-pressed="false">Approved</button><button type="button" data-ws-view="declined" aria-pressed="false">Declined</button><button type="button" data-ws-view="all" aria-pressed="false">All</button></div>
+        <button class="btn icon" type="button" data-ws-refresh title="Refresh" aria-label="Refresh">↻</button></div>
+    </header>
+    <div class="note" id="ws-note" hidden></div>
+    <section class="panel" id="ws-body"></section>
   </div>
   <div id="tab-pack" hidden>
     <header class="top po-hdr">
@@ -1209,6 +1219,9 @@
 </script>
 <script>
 <!-- @inline js/labels.js -->
+</script>
+<script>
+<!-- @inline js/wholesale.js -->
 </script>
 <script>
 <!-- @inline js/amz-research.js -->
