@@ -24,7 +24,7 @@ def main(argv: list[str] | None = None) -> None:
     load_env()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("job", choices=["hourly", "nightly", "backfill", "shopify-daily", "shopify-sales", "shopify-orders",
-                                    "catalog", "cost-watch", "cost-updates", "fbm-inventory", "location-stock", "shopify-payouts", "shopify-fees", "shopify-order-payments", "shopify-pickups", "labels", "amazon-transactions", "amazon-listings", "shopify-po-probe", "shopify-pos", "acenrally", "acenrally-catalog", "veeqo", "price-match", "price-match-preview", "price-match-apply", "stockouts", "inventory-history"])
+                                    "catalog", "cost-watch", "cost-updates", "fbm-inventory", "location-stock", "shopify-payouts", "shopify-fees", "shopify-order-payments", "shopify-pickups", "labels", "amazon-transactions", "amazon-listings", "shopify-po-probe", "shopify-pos", "acenrally", "acenrally-catalog", "veeqo", "price-match", "price-match-preview", "price-match-apply", "stockouts", "inventory-history", "b2b-prices", "b2b-prices-preview"])
     ap.add_argument("file", nargs="?", help="report file for amazon-* jobs")
     ap.add_argument("--since", type=dt.date.fromisoformat)
     ap.add_argument("--until", type=dt.date.fromisoformat)
@@ -168,6 +168,18 @@ def main(argv: list[str] | None = None) -> None:
         # after the catalog sync: yesterday's sales without cost + this morning's cost changes -> jt.docs
         from . import cost_watch
         run("cost_watch", lambda: cost_watch.run(conn, today - dt.timedelta(days=1), today))
+
+    if a.job in ("nightly", "b2b-prices", "b2b-prices-preview"):
+        # wholesale cost-plus prices -> Shopify price lists + list_price metafield (migration 228, sync/b2b.py);
+        # nightly only once jt.settings b2b_prices.nightly is true
+        def b2b_on():
+            with conn.cursor() as cur:
+                cur.execute("select coalesce((value->>'nightly')::boolean, false) from jt.settings where key = 'b2b_prices'")
+                r = cur.fetchone()
+            return bool(r and r[0])
+        if a.job != "nightly" or b2b_on():
+            from . import b2b
+            run("b2b_prices", lambda: b2b.run(shopify(), conn, preview=a.job == "b2b-prices-preview"))
 
     if a.job in ("hourly", "nightly", "backfill", "labels"):
         from .shipstation import sync_labels
