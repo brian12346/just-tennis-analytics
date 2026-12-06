@@ -18,6 +18,9 @@
 //   accounts                                     -> {companies: [...], tiers, terms}  every Shopify B2B company with its
 //                                                   locations' tier (from catalog), other catalogs, terms, tax, open balance
 //   account_set {company_id, location_id, tier_key ("" = none), terms_days (0 = prepay), credit_limit, remove_catalog_ids?}
+//   statement {company_id}                       -> {html, subject, to, total, overdue, items}  preview (open invoices + aging)
+//   statement_send {company_ids: [...], test_to?} -> {results: [{company_id, ok, to, total, error?}]}  emails via Resend
+//           (Vault resend_api_key; jt.settings statements {from, reply_to, bcc, note}); test_to sends to that address only
 import { createClient } from "jsr:@supabase/supabase-js@2";
 
 const CORS = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-jt-key", "Access-Control-Allow-Methods": "POST, OPTIONS" };
@@ -27,12 +30,12 @@ const VERSION = "2026-07";
 const BUCKET = "wholesale-certs";
 const RESELLER_STATES = new Set("AK AL AR AZ CA CO CT DC DE FL GA HI IA ID IL IN KS KY LA MA MD ME MI MN MO MS MT NC ND NE NH NJ NM NV NY OH OK OR PA RI SC SD TN TX UT VA VT WA WI WV WY".split(" "));
 
-let credsCache: Record<string, string> | null = null;
-async function creds(): Promise<Record<string, string>> {
-  if (credsCache) return credsCache;
+let credsCache: Record<string, any> | null = null, credsAt = 0;
+async function creds(): Promise<Record<string, any>> {
+  if (credsCache && Date.now() - credsAt < 300000) return credsCache;   // re-read every 5 minutes (secrets and settings change)
   const { data, error } = await admin.rpc("jt_wholesale_creds");
   if (error) throw new Error("credentials: " + error.message);
-  credsCache = data || {};
+  credsCache = data || {}; credsAt = Date.now();
   return credsCache!;
 }
 
@@ -326,6 +329,115 @@ async function accountSet(b: any, who: string) {
   return { ok: true, done };
 }
 
+// ---------- monthly statements (open invoices + aging, emailed with Resend)
+const STMT_Q = `query($after: String) { orders(first: 100, after: $after, query: "financial_status:pending OR financial_status:partially_paid", sortKey: CREATED_AT) {
+  pageInfo { hasNextPage endCursor }
+  nodes { id name createdAt poNumber statusPageUrl
+    purchasingEntity { ... on PurchasingCompany { company { id } location { id name } } }
+    totalPriceSet { shopMoney { amount } } totalOutstandingSet { shopMoney { amount } } } } }`;
+// due date = order date + the location's Net days (order.paymentTerms needs read_payment_terms, which the app may not have)
+const TERMS_Q = `query($after: String) { companyLocations(first: 100, after: $after) { pageInfo { hasNextPage endCursor }
+  nodes { id buyerExperienceConfiguration { paymentTermsTemplate { name dueInDays } } } } }`;
+const pacificDay = (d: Date) => new Date(d.toLocaleString("en-US", { timeZone: "America/Los_Angeles" }));
+const fmtDate = (s: string) => new Date(s).toLocaleDateString("en-US", { timeZone: "America/Los_Angeles", month: "short", day: "numeric", year: "numeric" });
+const usd = (n: number) => "$" + n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const h = (x: unknown) => String(x ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]!));
+
+async function openByCompany(): Promise<Map<string, any[]>> {
+  const terms = new Map<string, any>(); let after: string | null = null;
+  for (let i = 0; i < 10; i++) {
+    const d = await gql(TERMS_Q, { after });
+    for (const l of d.companyLocations.nodes) terms.set(l.id, l.buyerExperienceConfiguration?.paymentTermsTemplate || null);
+    if (!d.companyLocations.pageInfo.hasNextPage) break; after = d.companyLocations.pageInfo.endCursor;
+  }
+  const m = new Map<string, any[]>(); after = null;
+  for (let i = 0; i < 10; i++) {
+    const d = await gql(STMT_Q, { after });
+    for (const o of d.orders.nodes) {
+      const cid = o.purchasingEntity?.company?.id; if (!cid) continue;
+      const bal = Number(o.totalOutstandingSet?.shopMoney?.amount || 0); if (bal <= 0.004) continue;
+      const t = terms.get(o.purchasingEntity?.location?.id || "");
+      const due = t?.dueInDays ? new Date(new Date(o.createdAt).getTime() + t.dueInDays * 864e5).toISOString() : o.createdAt;
+      const late = Math.floor((pacificDay(new Date()).getTime() - pacificDay(new Date(due)).getTime()) / 864e5);
+      (m.get(cid) || m.set(cid, []).get(cid))!.push({ name: o.name, date: o.createdAt, po: o.poNumber || "", location: o.purchasingEntity?.location?.name || "",
+        total: Number(o.totalPriceSet?.shopMoney?.amount || 0), balance: bal, due, terms: t?.name || "Due on receipt",
+        late: Math.max(late, 0), url: o.statusPageUrl || "" });
+    }
+    if (!d.orders.pageInfo.hasNextPage) break; after = d.orders.pageInfo.endCursor;
+  }
+  return m;
+}
+async function companyInfo(id: string) {
+  const d = await gql(`query($c: ID!) { company(id: $c) { id name mainContact { customer { displayName defaultEmailAddress { emailAddress } } }
+    credit: metafield(namespace: "custom", key: "credit_limit") { value } } }`, { c: id });
+  if (!d.company) throw new Error("No such company in Shopify.");
+  let credit: number | null = null; try { credit = d.company.credit?.value ? Number(JSON.parse(d.company.credit.value).amount) : null; } catch (_) { credit = null; }
+  return { id, name: d.company.name, contact: d.company.mainContact?.customer?.displayName || "", email: d.company.mainContact?.customer?.defaultEmailAddress?.emailAddress || "", credit };
+}
+function statementHtml(co: any, items: any[], note: string) {
+  const asOf = new Date().toLocaleDateString("en-US", { timeZone: "America/Los_Angeles", month: "long", day: "numeric", year: "numeric" });
+  const B = [["Current", (x: any) => x.late === 0], ["1–30 days", (x: any) => x.late >= 1 && x.late <= 30], ["31–60 days", (x: any) => x.late >= 31 && x.late <= 60], ["Over 60 days", (x: any) => x.late > 60]] as const;
+  const total = items.reduce((a, x) => a + x.balance, 0);
+  const td = "padding:8px 10px;border-bottom:1px solid #e3e6eb;font-size:14px;", th = "padding:8px 10px;border-bottom:2px solid #002676;font-size:12px;text-transform:uppercase;letter-spacing:.04em;color:#5b6472;text-align:left;";
+  const rows = items.map((x) => `<tr><td style="${td}"><b>${h(x.name)}</b>${x.po ? `<br><span style="color:#5b6472;font-size:12px">PO ${h(x.po)}</span>` : ""}${x.location ? `<br><span style="color:#5b6472;font-size:12px">${h(x.location)}</span>` : ""}</td>
+    <td style="${td}">${fmtDate(x.date)}</td><td style="${td}">${fmtDate(x.due)}<br><span style="color:#5b6472;font-size:12px">${h(x.terms)}</span></td>
+    <td style="${td}text-align:right">${usd(x.total)}</td><td style="${td}text-align:right"><b>${usd(x.balance)}</b>${x.late ? `<br><span style="color:#b42318;font-size:12px">${x.late} day${x.late === 1 ? "" : "s"} past due</span>` : ""}</td>
+    <td style="${td}">${x.url ? `<a href="${h(x.url)}" style="color:#002676">Pay / view</a>` : ""}</td></tr>`).join("");
+  const aging = B.map(([label, f]) => { const v = items.filter(f as any).reduce((a, x) => a + x.balance, 0);
+    return `<td style="padding:10px;text-align:center;border:1px solid #e3e6eb"><div style="font-size:12px;color:#5b6472">${label}</div><div style="font-size:16px;font-weight:600;${label !== "Current" && v > 0 ? "color:#b42318" : ""}">${usd(v)}</div></td>`; }).join("");
+  return `<!doctype html><html><body style="margin:0;background:#f6f7f9;font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;color:#0b1b3f">
+  <div style="max-width:760px;margin:0 auto;padding:24px 16px"><div style="background:#fff;border:1px solid #e3e6eb;border-radius:12px;padding:24px">
+  <div style="font-size:22px;font-weight:700;color:#002676">Just Tennis</div><div style="color:#5b6472;font-size:13px">9925 Businesspark Ave, Suite C · San Diego, CA 92131</div>
+  <h1 style="font-size:20px;margin:20px 0 4px">Statement of account</h1><div style="font-size:14px">${h(co.name)}${co.contact ? ` · Attn: ${h(co.contact)}` : ""}<br><span style="color:#5b6472">As of ${asOf}</span></div>
+  <table style="width:100%;border-collapse:collapse;margin:18px 0"><tr>${aging}<td style="padding:10px;text-align:center;border:1px solid #002676;background:#eef1f4"><div style="font-size:12px;color:#5b6472">Total due</div><div style="font-size:18px;font-weight:700">${usd(total)}</div></td></tr></table>
+  ${items.length ? `<table style="width:100%;border-collapse:collapse"><thead><tr><th style="${th}">Order</th><th style="${th}">Date</th><th style="${th}">Due</th><th style="${th}text-align:right">Amount</th><th style="${th}text-align:right">Balance</th><th style="${th}"></th></tr></thead><tbody>${rows}</tbody></table>`
+    : `<p style="font-size:14px">No open invoices — thank you!</p>`}
+  ${co.credit ? `<p style="font-size:13px;color:#5b6472;margin-top:14px">Credit limit ${usd(co.credit)} · available ${usd(Math.max(co.credit - total, 0))}</p>` : ""}
+  ${note ? `<p style="font-size:14px;margin-top:18px">${h(note)}</p>` : ""}
+  </div><p style="font-size:12px;color:#7a8494;text-align:center">Questions about this statement? Just reply to this email.</p></div></body></html>`;
+}
+async function statement(companyId: string, opens?: Map<string, any[]>) {
+  const c = await creds();
+  const co = await companyInfo(companyId);
+  const items = ((opens || await openByCompany()).get(companyId) || []).sort((a, b) => a.due.localeCompare(b.due));
+  const total = items.reduce((a, x) => a + x.balance, 0), overdue = items.filter((x) => x.late > 0).reduce((a, x) => a + x.balance, 0);
+  const month = new Date().toLocaleDateString("en-US", { timeZone: "America/Los_Angeles", month: "long", year: "numeric" });
+  return { co, items, total, overdue, to: co.email, subject: `Just Tennis statement — ${co.name} — ${month}`, html: statementHtml(co, items, c.statements?.note || "") };
+}
+async function statementSend(b: any, who: string) {
+  const c = await creds();
+  if (!c.resend_api_key) throw new Error("Email isn't set up yet — add resend_api_key in Supabase Vault (Resend account, justtennis.com verified).");
+  const st = c.statements || {};
+  const ids: string[] = (b.company_ids || []).slice(0, 100);
+  if (!ids.length) throw new Error("Pick at least one account.");
+  const test = String(b.test_to || "").trim();
+  const opens = await openByCompany();
+  const results: any[] = [];
+  for (const id of ids) {
+    let r: any = { company_id: id, ok: false };
+    try {
+      const s = await statement(id, opens);
+      r = { ...r, name: s.co.name, total: s.total, overdue: s.overdue };
+      const to = test || s.to;
+      if (!to) throw new Error("No email on the main contact in Shopify.");
+      if (!test && !s.items.length && !b.include_zero) { r.skipped = "nothing open"; results.push(r); continue; }
+      const res = await fetch("https://api.resend.com/emails", { method: "POST", headers: { Authorization: `Bearer ${c.resend_api_key}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ from: st.from || "Just Tennis <statements@justtennis.com>", to: [to], subject: (test ? "[TEST] " : "") + s.subject, html: s.html,
+          ...(st.reply_to ? { reply_to: st.reply_to } : {}), ...(st.bcc && !test ? { bcc: [st.bcc] } : {}) }) });
+      const out = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(out?.message || `Resend error ${res.status}`);
+      r = { ...r, ok: true, to, resend_id: out.id };
+      await admin.rpc("jt_statement_log", { p: { company_id: id, company_name: s.co.name, to_email: to, total: s.total, overdue: s.overdue,
+        items: s.items.map((x: any) => ({ name: x.name, balance: x.balance, due: x.due, late: x.late })), test: !!test, resend_id: out.id, sent_by: who } });
+    } catch (e) {
+      r.error = String((e as Error)?.message || e);
+      await admin.rpc("jt_statement_log", { p: { company_id: id, company_name: r.name || null, to_email: test || null, total: r.total ?? null, test: !!test, error: r.error, sent_by: who } });
+    }
+    results.push(r);
+  }
+  return { ok: true, results };
+}
+
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
   if (req.method !== "POST") return json({ ok: false, error: "POST only" }, 405);
@@ -355,6 +467,8 @@ Deno.serve(async (req) => {
     if (b.action === "approve") return json(await approve(b, who));
     if (b.action === "accounts") return json(await accounts());
     if (b.action === "account_set") return json(await accountSet(b, who));
+    if (b.action === "statement") { const s = await statement(b.company_id); return json({ ok: true, html: s.html, subject: s.subject, to: s.to, total: s.total, overdue: s.overdue, items: s.items }); }
+    if (b.action === "statement_send") return json(await statementSend(b, who));
     if (b.action === "decline") {
       await set(b.id, { status: "declined", review_notes: b.reason ?? undefined, reviewed_by: who });
       return json({ ok: true });

@@ -125,7 +125,7 @@
   const TERMS = [[0, "Prepay (card at checkout)"], [7, "Net 7"], [15, "Net 15"], [30, "Net 30"], [45, "Net 45"], [60, "Net 60"]];
   async function loadAccounts() {
     S.accLoading = true; S.accErr = null; render();
-    try { const out = await call({ action: "accounts" }); if (!out || out.ok === false) throw { message: (out && out.error) || "Couldn't read the companies from Shopify." }; S.acc = out; }
+    try { const [out] = await Promise.all([call({ action: "accounts" }), loadSent()]); if (!out || out.ok === false) throw { message: (out && out.error) || "Couldn't read the companies from Shopify." }; S.acc = out; }
     catch (e) { S.accErr = msg(e); }
     S.accLoading = false; render();
   }
@@ -138,9 +138,16 @@
     const rows = [];
     for (const c of cos) c.locations.forEach((l, i) => rows.push({ c, l, first: i === 0, n: c.locations.length }));
     const onTier = rows.filter(x => x.l.tier).length;
-    return `<p class="small muted">${cos.length} companies in Shopify · ${onTier} location${onTier === 1 ? "" : "s"} on a wholesale tier · live from Shopify${S.accLoading ? " · refreshing…" : ""}.
+    const owing = cos.filter(c => c.open > 0);
+    const sent = S.sent || {};
+    const bar = `<div class="bobar"><span><b>Monthly statements</b> — open invoices + aging, emailed to each account's main contact.
+        ${owing.length} account${owing.length === 1 ? "" : "s"} with a balance (${money(owing.reduce((a, c) => a + c.open, 0))}).</span>
+      <span class="dbtns"><input class="inp" id="ws-testto" type="email" placeholder="test: your email" style="width:190px">
+        <button class="mini" type="button" data-ws-stmt-test${S.busy ? " disabled" : ""}>Send test of all</button>
+        <button class="mini primary" type="button" data-ws-stmt-all${S.busy || !owing.length ? " disabled" : ""}>${S.busy === "stmt" ? "Sending…" : `Send to ${owing.length}`}</button></span></div>`;
+    return bar + `<p class="small muted">${cos.length} companies in Shopify · ${onTier} location${onTier === 1 ? "" : "s"} on a wholesale tier · live from Shopify${S.accLoading ? " · refreshing…" : ""}.
         A location can be on one tier; "own catalog" is a price list made for that company in Shopify — if it stays on both, the buyer gets the lower price.</p>
-      <div class="tbl-wrap tall"><table><thead><tr><th class="l">Company</th><th class="l">Location</th><th class="l">Tier</th><th class="l">Terms</th><th>Credit limit</th><th>Open balance</th><th class="l">Tax</th><th>Spent</th><th></th></tr></thead><tbody>${rows.map(({ c, l, first, n }) => {
+      <div class="tbl-wrap tall"><table><thead><tr><th class="l">Company</th><th class="l">Location</th><th class="l">Tier</th><th class="l">Terms</th><th>Credit limit</th><th>Open balance</th><th class="l">Tax</th><th>Spent</th><th class="l">Statement</th><th></th></tr></thead><tbody>${rows.map(({ c, l, first, n }) => {
         const key = esc(l.id), app = appBy.get(c.id), curDays = l.terms && l.terms.dueInDays != null ? l.terms.dueInDays : (l.terms ? -1 : 0);
         const termOpts = (curDays === -1 ? `<option value="keep" selected>${esc(l.terms.name)}</option>` : "") + TERMS.map(([d, t]) => `<option value="${d}"${curDays === d ? " selected" : ""}>${t}</option>`).join("");
         const over = c.credit_limit && c.open > c.credit_limit;
@@ -155,6 +162,7 @@
           <td>${first ? `<span class="${over ? "neg" : ""}" title="${esc(c.open_orders.join(", "))}">${c.open ? money(c.open) : "—"}</span>${over ? `<div class="meta small neg">over limit</div>` : ""}` : ""}</td>
           <td class="l">${l.tax_exempt ? `<span class="pill ok">Exempt</span>` : `<span class="small muted">Taxed</span>`}${l.tax_id ? `<div class="meta small muted">${esc(l.tax_id)}</div>` : ""}</td>
           <td>${first ? money(c.spent) + `<div class="meta small muted">${c.orders} order${c.orders === 1 ? "" : "s"}</div>` : ""}</td>
+          <td class="l">${first ? `<button class="mini" type="button" data-ws-stmt="${esc(c.id)}">Statement</button>${sent[c.id] ? `<div class="meta small muted">sent ${esc(when(sent[c.id]))}</div>` : ""}` : ""}</td>
           <td><button class="mini primary" type="button" data-ws-accsave="${key}"${S.busy ? " disabled" : ""}>${S.busy === "acc:" + l.id ? "Saving…" : "Save"}</button></td></tr>`;
       }).join("")}</tbody></table></div>`;
   }
@@ -177,6 +185,34 @@
     try { const out = await call(body); if (!out || out.ok === false) throw { message: (out && out.error) || "Save failed." }; S.note = `${co.name}: ${(out.done || []).join(", ") || "saved"}.`; }
     catch (e) { S.err = msg(e); render(); S.err = null; S.busy = ""; return; }
     S.busy = ""; await loadAccounts();
+  }
+
+
+  // ---------- statements
+  async function loadSent() {
+    try { const r = await JT.run(`select company_id as c0, max(sent_at)::text as c1 from jt.statement_sends where not test and error is null group by 1`, true, 60000);
+      S.sent = Object.fromEntries(r.map(x => [val(x, 0), val(x, 1)])); } catch (_) { S.sent = S.sent || {}; }
+  }
+  async function previewStatement(id) {
+    const w = window.open("", "_blank");
+    try {
+      const out = await call({ action: "statement", company_id: id }); if (!out || out.ok === false) throw { message: (out && out.error) || "Couldn't build the statement." };
+      const co = (S.acc.companies || []).find(c => c.id === id) || {};
+      const bar = `<div style="position:sticky;top:0;background:#002676;color:#fff;padding:10px 16px;font:14px -apple-system,sans-serif;display:flex;gap:12px;align-items:center;flex-wrap:wrap">
+        <b>Preview</b><span>To: ${esc(out.to || "no email on file")} · ${esc(out.subject)}</span></div>`;
+      if (w) { w.document.open(); w.document.write(out.html.replace("<body", "<body data-x").replace(/(<body[^>]*>)/, "$1" + bar)); w.document.close(); }
+      if (co.name && confirm(`Email this statement to ${co.name} (${out.to || "no email"}) now?\n\nBalance ${money(out.total)}${out.overdue ? `, ${money(out.overdue)} past due` : ""}.`)) await sendStatements([id], "");
+    } catch (e) { if (w) w.close(); S.err = msg(e); render(); S.err = null; }
+  }
+  async function sendStatements(ids, testTo) {
+    if (S.busy) return; S.busy = "stmt"; S.note = testTo ? `Sending test statements to ${testTo}…` : "Sending statements…"; render();
+    try {
+      const out = await call({ action: "statement_send", company_ids: ids, ...(testTo ? { test_to: testTo } : {}) });
+      if (!out || out.ok === false) throw { message: (out && out.error) || "Sending failed." };
+      const ok = out.results.filter(r => r.ok), bad = out.results.filter(r => !r.ok && !r.skipped), skip = out.results.filter(r => r.skipped);
+      S.note = `${testTo ? "Test " : ""}statements sent: ${ok.length}${skip.length ? ` · skipped ${skip.length} with nothing open` : ""}${bad.length ? ` · failed: ${bad.map(r => `${r.name || r.company_id} (${r.error})`).join("; ")}` : ""}.`;
+    } catch (e) { S.note = ""; S.err = msg(e); }
+    S.busy = ""; await loadSent(); render(); S.err = null;
   }
 
   const form = () => ({ tier_key: $("ws-tier")?.value, credit_limit_approved: ($("ws-credit")?.value || "").replace(/[$,\s]/g, ""), terms_approved: $("ws-terms")?.value,
@@ -215,6 +251,14 @@
   $("tab-wholesale").addEventListener("click", (e) => {
     const v = e.target.closest("[data-ws-view]"); if (v) { S.view = v.dataset.wsView; S.open = null; S.note = ""; if (S.view === "accounts" && !S.acc && !S.accLoading) loadAccounts(); else render(); return; }
     const as = e.target.closest("[data-ws-accsave]"); if (as) { saveAccount(as.dataset.wsAccsave); return; }
+    const sp = e.target.closest("[data-ws-stmt]"); if (sp) { previewStatement(sp.dataset.wsStmt); return; }
+    if (e.target.closest("[data-ws-stmt-all]") || e.target.closest("[data-ws-stmt-test]")) {
+      const test = !!e.target.closest("[data-ws-stmt-test]"), to = ($("ws-testto")?.value || "").trim();
+      const ids = (S.acc.companies || []).filter(c => c.open > 0).map(c => c.id);
+      if (test && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(to)) { S.err = "Type your email in the test box first."; render(); S.err = null; return; }
+      if (!test && !confirm(`Email statements to ${ids.length} account${ids.length === 1 ? "" : "s"} with a balance?`)) return;
+      sendStatements(ids, test ? to : ""); return;
+    }
     if (e.target.closest("[data-ws-accload]")) { loadAccounts(); return; }
     const c = e.target.closest("[data-ws-cert]"); if (c) { openCert(c.dataset.wsCert); return; }
     const a = e.target.closest("[data-ws-act]"); if (a) { act(a.dataset.wsAct, S.open); return; }
