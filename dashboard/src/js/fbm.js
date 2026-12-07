@@ -208,7 +208,7 @@
     const asins = new Set(all.map(l => l.asin)), atFba = [...asins].filter(a => (fbaOf(a) || {}).stocked).length;
     const snap = [...S.fba.values()].map(g => g.snapshot).find(Boolean);
     const fromLoc = f && f.stock_source === "location";
-    sub.innerHTML = `${asins.size.toLocaleString()} ASINs (${all.length.toLocaleString()} FBM listings) with Shopify stock at <b>${esc(loc)}</b> · <b>${atFba.toLocaleString()}</b> also stocked at FBA${snap ? ` (FBA report ${esc(fmtDT(snap))})` : ""} — those stay at 0 on FBM` +
+    sub.innerHTML = `${asins.size.toLocaleString()} ASINs (${all.length.toLocaleString()} FBM listings) with Shopify stock at <b>${esc(loc)}</b> · <b>${atFba.toLocaleString()}</b> also stocked at FBA${snap ? ` (FBA stock as of ${esc(fmtDT(snap))})` : ""} — those stay at 0 on FBM` +
       (fromLoc ? ` · stock as of ${esc(fmtDT(f.stock_at))} <button class="mini" type="button" id="fbl-stock">Refresh stock</button>` : ` · <span class="warnt">stock shown is the total across locations until the first ${esc(loc)} stock sync</span> <button class="mini" type="button" id="fbl-stock">Get ${esc(loc)} stock</button>`) +
       `${f ? ` · listings ${/Amazon API/.test(f.report_file || "") ? "fetched" : "uploaded"} ${esc(fmtDT(f.report_at))}` : ""}`;
     const list = listingsShown(), groups = groupsShown(list), om = overMap();
