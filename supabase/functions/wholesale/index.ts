@@ -21,6 +21,15 @@
 //   statement {company_id}                       -> {html, subject, to, total, overdue, items}  preview (open invoices + aging)
 //   statement_send {company_ids: [...], test_to?} -> {results: [{company_id, ok, to, total, error?}]}  emails via Resend
 //           (Vault resend_api_key; jt.settings statements {from, reply_to, bcc, note}); test_to sends to that address only
+// Per-customer catalogs (Dec 10; tables from the Shopify session, pushed by edge function jt-pricelist):
+//   ws_costs_save {rows: [{variant_id, cost, note?}]}           -> wholesale cost (jt.b2b_costs, source manual)
+//   ws_costs_from_lists {vendor}                                 -> wholesale cost from the newest vendor price list
+//   ws_catalog_update {catalog_id, mode?, value?, vendors?, product_types?, cap_at_retail?, limit_products?, title?, push?}
+//   ws_override_set {catalog_id, rows: [{variant_id, price ("" = clear), note?}], push?}
+//   ws_sync {catalog_id?}                                        -> push to Shopify now (jt-pricelist sync)
+//   ws_build {location_id, company_id?, title, mode, value, vendors?, product_types?, cap_at_retail?, limit_products?}
+//           -> a customer's own catalog; the location comes off the shared tier catalogs
+//   approve now builds the customer's own catalog from the tier's rule (instead of adding the shared tier catalog)
 import { createClient } from "jsr:@supabase/supabase-js@2";
 
 const CORS = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-jt-key", "Access-Control-Allow-Methods": "POST, OPTIONS" };
@@ -192,10 +201,15 @@ async function approve(b: any, who: string) {
     await set(a.id, { shopify_location_id: locationId, shopify_contact_id: contactId });
   }
 
-  // 2. the tier's catalog (skips if already on it)
-  const cat = await gql(`mutation($c: ID!, $l: [ID!]!) { catalogContextUpdate(catalogId: $c, contextsToAdd: {companyLocationIds: $l}) { userErrors { message code } } }`, { c: tier.catalog_id, l: [locationId] });
-  const ce = (cat.catalogContextUpdate.userErrors || []).filter((e: any) => !/already/i.test(e.message));
-  if (ce.length) throw new Error("Adding the tier catalog: " + ce.map((e: any) => e.message).join("; "));
+  // 2. the customer's own catalog, priced from the tier's rule (cost + N% from wholesale cost, or N% off retail),
+  //    limited to products that have a wholesale price; brand / category filters are set on Wholesale › Catalogs
+  const existingCat = await gql(`query($l: ID!) { companyLocation(id: $l) { catalogs(first: 20) { nodes { id } } } }`, { l: locationId });
+  const { data: own } = await admin.rpc("jt_b2b_catalog_ids");
+  const hasOwn = (existingCat.companyLocation?.catalogs?.nodes || []).some((x: any) => (own || []).includes(x.id));
+  let catalog: any = null;
+  if (!hasOwn) catalog = await buildCatalog({ location_id: locationId, company_id: companyId, title: a.dba || a.business_name,
+    mode: tier.kind === "pct_off" ? "pct" : "cost", value: tier.value, vendors: b.vendors || null, product_types: b.product_types || null,
+    cap_at_retail: b.cap_at_retail !== false, limit_products: true }, who);
 
   // 3. company metafields
   const mf: any[] = [{ ownerId: companyId, namespace: "custom", key: "wholesale_tier", type: "single_line_text_field", value: tier.key },
@@ -220,7 +234,8 @@ async function approve(b: any, who: string) {
   uerr(w.companyContactSendWelcomeEmail, "Sending the welcome email");
 
   await set(a.id, { status: "approved", reviewed_by: who });
-  return { ok: true, company_id: companyId, location_id: locationId, contact_id: contactId, tier: tier.key, role: role?.name || null };
+  return { ok: true, company_id: companyId, location_id: locationId, contact_id: contactId, tier: tier.key, role: role?.name || null,
+    catalog_prices: catalog?.prices_set ?? null, catalog_products: catalog?.products_added ?? null };
 }
 
 
@@ -327,6 +342,37 @@ async function accountSet(b: any, who: string) {
   }
   console.log(`account_set by ${who}: ${b.company_id} ${b.location_id} ${done.join(", ")}`);
   return { ok: true, done };
+}
+
+// ---------- per-customer catalogs (jt-pricelist does the Shopify side)
+async function pricelist(body: Record<string, unknown>) {
+  const c = await creds();
+  const r = await fetch(`${Deno.env.get("SUPABASE_URL")}/functions/v1/jt-pricelist`, { method: "POST",
+    headers: { "Content-Type": "application/json", "x-jt-key": c.jt_fn_key, Authorization: `Bearer ${Deno.env.get("SUPABASE_ANON_KEY") || ""}` }, body: JSON.stringify(body) });
+  const out = await r.json().catch(() => ({ ok: false, error: `jt-pricelist ${r.status}` }));
+  if (!out || out.ok === false) throw new Error(out?.error || "Pushing to Shopify failed.");
+  return out;
+}
+const rpc = async (fn: string, args: Record<string, unknown>) => { const { data, error } = await admin.rpc(fn, args); if (error) throw new Error(error.message); return data; };
+async function offTierCatalogs(locationId: string) {
+  const { data } = await admin.rpc("jt_wholesale_get", { p_id: "00000000-0000-0000-0000-000000000000" });
+  const tiers = (data?.tiers || []);
+  const cur = await gql(`query($l: ID!) { companyLocation(id: $l) { catalogs(first: 20) { nodes { id } } } }`, { l: locationId });
+  const on = new Set((cur.companyLocation?.catalogs?.nodes || []).map((x: any) => x.id));
+  const removed: string[] = [];
+  for (const t of tiers) if (on.has(t.catalog_id)) {
+    const r = await gql(`mutation($c: ID!, $l: [ID!]!) { catalogContextUpdate(catalogId: $c, contextsToRemove: {companyLocationIds: $l}) { userErrors { message } } }`, { c: t.catalog_id, l: [locationId] });
+    uerr(r.catalogContextUpdate, `Taking it off ${t.label}`); removed.push(t.label);
+  }
+  return removed;
+}
+async function buildCatalog(b: any, who: string) {
+  if (!b.location_id) throw new Error("Pick a company location.");
+  const out = await pricelist({ action: "build", location_id: b.location_id, company_id: b.company_id || null, title: b.title || "Wholesale",
+    mode: b.mode, value: Number(b.value), vendors: b.vendors || null, product_types: b.product_types || null,
+    cap_at_retail: b.cap_at_retail !== false, limit_products: b.limit_products !== false, who });
+  const off = await offTierCatalogs(b.location_id);
+  return { ...out, off_tiers: off };
 }
 
 // ---------- monthly statements (open invoices + aging, emailed with Resend)
@@ -469,6 +515,25 @@ Deno.serve(async (req) => {
     if (b.action === "account_set") return json(await accountSet(b, who));
     if (b.action === "statement") { const s = await statement(b.company_id); return json({ ok: true, html: s.html, subject: s.subject, to: s.to, total: s.total, overdue: s.overdue, items: s.items }); }
     if (b.action === "statement_send") return json(await statementSend(b, who));
+    if (b.action === "ws_costs_save") {
+      const rows = (b.rows || []).filter((r: any) => r && r.variant_id && Number(r.cost) > 0).slice(0, 5000)
+        .map((r: any) => ({ variant_id: String(r.variant_id), cost: Number(r.cost), note: r.note ?? null }));
+      return json({ ok: true, saved: await rpc("jt_b2b_cost_set", { p_rows: rows, p_who: who, p_source: "manual" }) });
+    }
+    if (b.action === "ws_costs_from_lists") return json({ ok: true, ...(await rpc("jt_b2b_costs_from_lists", { p_vendor: b.vendor || null, p_who: who })) });
+    if (b.action === "ws_catalog_update") {
+      const p: Record<string, unknown> = { catalog_id: b.catalog_id };
+      for (const k of ["title", "mode", "value", "vendors", "product_types", "cap_at_retail", "limit_products"]) if (k in b) p[k] = b[k];
+      await rpc("jt_b2b_catalog_update", { p });
+      return json({ ok: true, push: b.push === false ? null : await pricelist({ action: "sync", catalog_id: b.catalog_id }) });
+    }
+    if (b.action === "ws_override_set") {
+      const rows = (b.rows || []).slice(0, 2000).map((r: any) => ({ variant_id: String(r.variant_id), price: r.price === "" || r.price == null ? "" : String(Number(r.price)), note: r.note ?? null }));
+      const n = await rpc("jt_b2b_override_set", { p_catalog_id: b.catalog_id, p_rows: rows, p_who: who });
+      return json({ ok: true, saved: n, push: b.push === false ? null : await pricelist({ action: "sync", catalog_id: b.catalog_id }) });
+    }
+    if (b.action === "ws_sync") return json({ ok: true, ...(await pricelist({ action: "sync", ...(b.catalog_id ? { catalog_id: b.catalog_id } : {}) })) });
+    if (b.action === "ws_build") return json({ ok: true, ...(await buildCatalog(b, who)) });
     if (b.action === "decline") {
       await set(b.id, { status: "declined", review_notes: b.reason ?? undefined, reviewed_by: who });
       return json({ ok: true });

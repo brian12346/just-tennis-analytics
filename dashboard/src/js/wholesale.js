@@ -4,6 +4,8 @@
 // permit, and the approve form (tier, credit limit, terms, tax-exempt). Approve sets the buyer up in Shopify in one go:
 // company + contact + location (tax exemption, Net 30), the tier's catalog, tier/credit metafields, contact role, and
 // Shopify's welcome email with the login link. The tab button shows how many applications are new.
+// Catalogs and Costs (Dec 10): each customer's own catalog (rule, brand/category filter, cap at retail, hand-set prices,
+// Push now) and the wholesale cost per product (edit, or take a brand's newest uploaded price list) — see the sections below.
 // Accounts (Dec 5): every B2B company in Shopify, live — tier (which tier catalog each location is on), its own catalog
 // if it has one, terms, credit limit, open balance, tax; change tier / terms / credit limit per location and Save.
 (() => {
@@ -74,6 +76,8 @@
     document.querySelectorAll("#ws-view button").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.wsView === S.view)));
     const note = $("ws-note"); note.hidden = !(S.err || S.note); note.className = "note " + (S.err ? "bad" : "info"); note.textContent = S.err || S.note;
     if (S.view === "accounts") { host.innerHTML = accountsHtml(); return; }
+    if (S.view === "costs") { host.innerHTML = costsHtml(); return; }
+    if (S.view === "catalogs") { host.innerHTML = catalogsHtml(); return; }
     if (S.rows == null) { host.innerHTML = `<p class="skel">Loading applications…</p>`; return; }
     const list = rows.filter(r => S.view === "all" ? true : S.view === "open" ? (r.status === "new" || r.status === "reviewing") : r.status === S.view);
     if (!list.length) { host.innerHTML = `<div class="empty-state"><h3>${S.view === "open" ? "No applications waiting" : "Nothing here"}</h3><p>Applications from justtennis.com/pages/wholesale show up here. The tab shows how many are new.</p></div>`; return; }
@@ -215,6 +219,146 @@
     S.busy = ""; await loadSent(); render(); S.err = null;
   }
 
+
+  // ---------- Costs: the wholesale cost per product (jt.b2b_costs) — the brand's dealer price, not what we paid after a deal.
+  // Customer catalogs on "cost + N%" are priced from it. Estimates (from Shopify cost) are shaded; a vendor's newest
+  // price list (Discontinued › Vendor pricelists) can replace them in one click, after a preview of how many change.
+  const SRC = { vendor_list: "Price list", manual: "Set by hand", shopify: "Estimate (Shopify cost)", sibling: "Estimate (other size)", po: "Estimate (PO)" };
+  const C = { vendor: "", src: "est", q: "", rows: null, sum: null, busy: "", err: null, edits: new Map() };
+  async function loadCostSummary(refresh) {
+    try {
+      const r = await JT.run(`with lc as (select distinct on (r.variant_id) r.variant_id from jt.vendor_price_rows r where r.variant_id is not null and r.cost > 0)
+        select v.vendor as c0, count(*)::text as c1, count(k.variant_id) filter (where k.source = 'vendor_list')::text as c2,
+          count(k.variant_id) filter (where k.source = 'manual')::text as c3, count(k.variant_id) filter (where k.source not in ('vendor_list', 'manual'))::text as c4,
+          count(*) filter (where k.variant_id is null)::text as c5, count(lc.variant_id) filter (where coalesce(k.source, '') <> 'vendor_list')::text as c6
+        from jt.variants v left join jt.b2b_costs k using (variant_id) left join lc using (variant_id)
+        where v.status = 'ACTIVE' and v.removed_at is null and v.price > 0 and coalesce(v.vendor, '') <> '' group by 1 order by count(*) desc`, refresh, 120000);
+      C.sum = r.map(x => ({ vendor: val(x, 0), n: +val(x, 1), list: +val(x, 2), manual: +val(x, 3), est: +val(x, 4), none: +val(x, 5), onList: +val(x, 6) }));
+    } catch (e) { C.err = msg(e); C.sum = C.sum || []; }
+  }
+  async function loadCosts(refresh) {
+    C.rows = null; render();
+    const where = ["v.status = 'ACTIVE'", "v.removed_at is null", "v.price > 0"];
+    if (C.vendor) where.push(`v.vendor = ${JT.q(C.vendor)}`);
+    if (C.src === "est") where.push("k.source not in ('vendor_list', 'manual')"); else if (C.src === "none") where.push("k.variant_id is null");
+    else if (C.src) where.push(`k.source = ${JT.q(C.src)}`);
+    if (C.q) { const q = JT.q("%" + C.q.replace(/[%_]/g, "") + "%"); where.push(`(v.sku ilike ${q} or v.product_title ilike ${q} or v.variant_title ilike ${q})`); }
+    try {
+      const r = await JT.run(`select v.variant_id::text as c0, v.product_title as c1, v.variant_title as c2, v.sku as c3, v.vendor as c4, v.price::text as c5, v.unit_cost::text as c6,
+          k.cost::text as c7, k.source as c8, k.note as c9, (select r.cost from jt.vendor_price_rows r join jt.vendor_price_lists l on l.id = r.list_id
+            where r.variant_id = v.variant_id and r.cost > 0 order by coalesce(l.effective_on, l.uploaded_at::date) desc, l.uploaded_at desc limit 1)::text as c10, v.product_id::text as c11
+        from jt.variants v left join jt.b2b_costs k using (variant_id) where ${where.join(" and ")} order by v.vendor, v.product_title, v.variant_title limit 300`, refresh, 60000);
+      C.rows = r.map(x => ({ id: val(x, 0), title: val(x, 1), vt: val(x, 2), sku: val(x, 3), vendor: val(x, 4), retail: val(x, 5), scost: val(x, 6), cost: val(x, 7), src: val(x, 8), note: val(x, 9), list: val(x, 10), pid: val(x, 11) }));
+      C.err = null;
+    } catch (e) { C.err = msg(e); C.rows = []; }
+    render();
+  }
+  function costsHtml() {
+    if (!C.sum) { if (!C.loading) { C.loading = true; loadCostSummary(false).then(() => { C.loading = false; loadCosts(false); }); } return `<p class="skel">Loading wholesale costs…</p>`; }
+    const tot = C.sum.reduce((a, x) => ({ n: a.n + x.n, list: a.list + x.list, manual: a.manual + x.manual, est: a.est + x.est, none: a.none + x.none }), { n: 0, list: 0, manual: 0, est: 0, none: 0 });
+    const sum = `<p class="small muted">Wholesale cost = the brand's dealer price (not a deal price). ${tot.list.toLocaleString()} from a price list · ${tot.manual.toLocaleString()} set by hand ·
+        <b>${tot.est.toLocaleString()} estimates</b> · ${tot.none.toLocaleString()} with none (not offered on cost-plus catalogs).</p>
+      <div class="tbl-wrap" style="max-height:260px"><table><thead><tr><th class="l">Brand</th><th>Products</th><th>Price list</th><th>By hand</th><th>Estimate</th><th>None</th><th class="l">Newest price list</th></tr></thead><tbody>${C.sum.filter(x => x.est || x.list || x.manual).slice(0, 40).map(x => `
+        <tr><td class="l"><button class="linkbtn" type="button" data-wc-vendor="${esc(x.vendor)}">${esc(x.vendor)}</button></td><td>${x.n.toLocaleString()}</td><td>${x.list.toLocaleString()}</td><td>${x.manual.toLocaleString()}</td>
+        <td class="${x.est ? "warnt" : ""}">${x.est.toLocaleString()}</td><td>${x.none.toLocaleString()}</td>
+        <td class="l">${x.onList ? `<button class="mini" type="button" data-wc-lists="${esc(x.vendor)}"${C.busy ? " disabled" : ""}>Use price list for ${x.onList.toLocaleString()}</button>` : `<span class="small muted">no list uploaded</span>`}</td></tr>`).join("")}</tbody></table></div>`;
+    const vendors = C.sum.map(x => x.vendor);
+    const filt = `<div class="filters" style="margin-top:12px"><label>Brand <select class="inp" id="wc-vendor"><option value="">All</option>${vendors.map(v => `<option${v === C.vendor ? " selected" : ""}>${esc(v)}</option>`).join("")}</select></label>
+      <label>Cost <select class="inp" id="wc-src">${[["est", "Estimates"], ["vendor_list", "From a price list"], ["manual", "Set by hand"], ["none", "No cost"], ["", "All"]].map(([k, t]) => `<option value="${k}"${k === C.src ? " selected" : ""}>${t}</option>`).join("")}</select></label>
+      <input class="inp" id="wc-q" type="search" placeholder="SKU or product" value="${esc(C.q)}" style="width:220px">
+      <button class="mini" type="button" data-wc-go>Show</button>
+      <button class="mini primary" type="button" data-wc-save${C.edits.size && !C.busy ? "" : " disabled"}>${C.busy === "save" ? "Saving…" : `Save ${C.edits.size || ""} change${C.edits.size === 1 ? "" : "s"}`}</button></div>`;
+    if (C.err) return sum + filt + `<div class="note bad">${esc(C.err)}</div>`;
+    if (!C.rows) return sum + filt + `<p class="skel">Loading…</p>`;
+    return sum + filt + `<p class="small muted">${C.rows.length >= 300 ? "First 300 — narrow it down with a brand or search." : `${C.rows.length} product${C.rows.length === 1 ? "" : "s"}.`} Edit a cost and Save; customers' prices update on the next push (Catalogs › Push now, or nightly).</p>
+      <div class="tbl-wrap tall"><table><thead><tr><th class="l">Product</th><th class="l">SKU</th><th>Retail</th><th>Shopify cost</th><th>Price list</th><th>Wholesale cost</th><th class="l">Source</th></tr></thead><tbody>${C.rows.map(r => {
+        const e = C.edits.get(r.id), est = r.src && r.src !== "vendor_list" && r.src !== "manual";
+        return `<tr${est ? ' class="guess"' : ""}><td class="l"><a class="olink" href="${ADMIN}/products/${esc(r.pid)}" target="_blank" rel="noopener">${esc(r.title)}</a>${r.vt && r.vt !== "Default Title" ? `<div class="meta small muted">${esc(r.vt)}</div>` : ""}</td>
+          <td class="l mono small">${esc(r.sku)}</td><td>${money2(r.retail)}</td><td>${money2(r.scost)}</td><td>${r.list ? money2(r.list) : "—"}</td>
+          <td><input class="inp num" data-wc-cost="${esc(r.id)}" inputmode="decimal" value="${esc(e != null ? e : r.cost != null ? Number(r.cost).toFixed(2) : "")}" placeholder="none"></td>
+          <td class="l small">${esc(SRC[r.src] || (r.src ? r.src : "—"))}${r.note ? `<div class="meta muted">${esc(r.note)}</div>` : ""}</td></tr>`; }).join("")}</tbody></table></div>`;
+  }
+  const money2 = (x) => x == null || x === "" ? "—" : "$" + Number(x).toFixed(2);
+
+  // ---------- Catalogs: each customer's own catalog (jt.b2b_catalogs) — rule, brand/category filter, cap at retail,
+  // "only products with a wholesale price", hand-set prices; Save pushes to Shopify (edge function jt-pricelist via `wholesale`).
+  const K = { list: null, opts: null, err: null, busy: "", open: null, q: "", hits: null };
+  async function loadCatalogs(refresh) {
+    try {
+      const [r, o] = await Promise.all([
+        JT.run(`select c.catalog_id as c0, c.title as c1, c.mode as c2, c.value::text as c3, coalesce(array_to_json(c.vendors), '[]'::json)::text as c4,
+            coalesce(array_to_json(c.product_types), '[]'::json)::text as c5, c.cap_at_retail::text as c6, c.limit_products::text as c7, c.active::text as c8,
+            c.synced_at::text as c9, c.location_id as c10, c.company_id as c11,
+            (select count(*) from jt.b2b_pushed p where p.catalog_id = c.catalog_id and p.live)::text as c12,
+            (select count(*) from jt.b2b_overrides o where o.catalog_id = c.catalog_id and o.live)::text as c13
+          from jt.b2b_catalogs c order by c.title`, refresh, 30000),
+        K.opts ? Promise.resolve(null) : JT.run(`select coalesce(jsonb_agg(distinct vendor) filter (where coalesce(vendor, '') <> ''), '[]')::text as c0,
+            coalesce(jsonb_agg(distinct product_type) filter (where coalesce(product_type, '') <> ''), '[]')::text as c1 from jt.variants where status = 'ACTIVE' and removed_at is null`, refresh, 3600000)]);
+      K.list = r.map(x => ({ id: val(x, 0), title: val(x, 1), mode: val(x, 2), value: +val(x, 3), vendors: JSON.parse(val(x, 4) || "[]"), types: JSON.parse(val(x, 5) || "[]"),
+        cap: val(x, 6) === "true", limit: val(x, 7) === "true", active: val(x, 8) === "true", synced: val(x, 9), loc: val(x, 10), co: val(x, 11), prices: +val(x, 12), hand: +val(x, 13) }));
+      if (o) K.opts = { vendors: JSON.parse(val(o[0], 0)).sort(), types: JSON.parse(val(o[0], 1)).sort() };
+      K.err = null;
+    } catch (e) { K.err = msg(e); K.list = K.list || []; }
+    render();
+  }
+  const ruleText = (c) => c.mode === "pct" ? `${c.value}% off retail` : `Wholesale cost + ${c.value}%`;
+  function catalogsHtml() {
+    if (!K.list) { if (!K.loading) { K.loading = true; loadCatalogs(false).then(() => { K.loading = false; }); } return `<p class="skel">Loading catalogs…</p>`; }
+    if (K.err) return `<div class="note bad">${esc(K.err)}</div>`;
+    const opts = K.opts || { vendors: [], types: [] };
+    const cards = K.list.map(c => {
+      const open = K.open === c.id;
+      return `<div class="panel" style="margin-bottom:12px"><div class="panel-head"><div><h2>${esc(c.title)}</h2><span class="small muted">${esc(ruleText(c))}${c.vendors.length ? ` · ${c.vendors.length} brand${c.vendors.length === 1 ? "" : "s"}` : " · all brands"}${c.types.length ? ` · ${c.types.length} categor${c.types.length === 1 ? "y" : "ies"}` : ""}
+          · ${c.cap ? "capped at retail" : "not capped"} · ${c.limit ? "only products with a wholesale price" : "all products"} · ${c.prices.toLocaleString()} prices in Shopify${c.hand ? ` · ${c.hand} hand-set` : ""}${c.synced ? ` · pushed ${esc(when(c.synced))}` : ""}${c.active ? "" : " · <b>inactive</b>"}</span></div>
+        <span class="dbtns"><button class="mini" type="button" data-wk-push="${esc(c.id)}"${K.busy ? " disabled" : ""}>${K.busy === "push:" + c.id ? "Pushing…" : "Push now"}</button><button class="mini" type="button" data-wk-open="${esc(c.id)}">${open ? "Close" : "Edit"}</button></span></div>
+        ${open ? `<div class="pmgrid">
+          <label class="stack">Rule<select class="inp" data-wk-f="mode"><option value="cost"${c.mode === "cost" ? " selected" : ""}>Wholesale cost + %</option><option value="pct"${c.mode === "pct" ? " selected" : ""}>% off retail</option></select></label>
+          <label class="stack">Percent<input class="inp num" data-wk-f="value" inputmode="decimal" value="${esc(String(c.value))}"></label>
+          <label class="inline"><input type="checkbox" data-wk-f="cap"${c.cap ? " checked" : ""}> Cap at retail (never above the store price)</label>
+          <label class="inline"><input type="checkbox" data-wk-f="limit"${c.limit ? " checked" : ""}> Only show products with a wholesale price</label></div>
+          <div class="pmgrid"><label class="stack">Brands (none = all)<select class="inp" data-wk-f="vendors" multiple size="8">${opts.vendors.map(v => `<option${c.vendors.includes(v) ? " selected" : ""}>${esc(v)}</option>`).join("")}</select></label>
+          <label class="stack">Categories (none = all)<select class="inp" data-wk-f="types" multiple size="8">${opts.types.map(v => `<option${c.types.includes(v) ? " selected" : ""}>${esc(v)}</option>`).join("")}</select></label></div>
+          <div class="dfoot"><span class="small muted">Saving pushes the changes to Shopify right away (only prices that differ).</span><button class="mini primary" type="button" data-wk-save="${esc(c.id)}"${K.busy ? " disabled" : ""}>${K.busy === "save:" + c.id ? "Saving…" : "Save & push"}</button></div>
+          <h3 class="psec">Hand-set prices <span class="small muted">— always win over the rule; clear the box to go back to the rule</span></h3>
+          <div class="row"><input class="inp" id="wk-q" type="search" placeholder="SKU or product" value="${esc(K.q)}" style="width:240px"><button class="mini" type="button" data-wk-find="${esc(c.id)}">Find</button><button class="mini" type="button" data-wk-hand="${esc(c.id)}">Show hand-set</button></div>
+          ${K.hits ? `<div class="tbl-wrap" style="max-height:420px"><table><thead><tr><th class="l">Product</th><th>Retail</th><th>Wholesale cost</th><th>Rule price</th><th class="l">Now</th><th>Hand-set</th></tr></thead><tbody>${K.hits.map(h => `
+            <tr><td class="l">${esc(h.title)}${h.vt && h.vt !== "Default Title" ? ` <span class="small muted">${esc(h.vt)}</span>` : ""}<div class="meta small muted mono">${esc(h.sku)}</div></td><td>${money2(h.retail)}</td><td>${money2(h.cost)}</td><td>${money2(h.rule)}</td>
+            <td class="l">${h.target != null ? money2(h.target) : "—"} <span class="small muted">${esc(h.src)}</span></td>
+            <td><input class="inp num" data-wk-ov="${esc(h.id)}" data-wk-was="${esc(h.ov ?? "")}" inputmode="decimal" value="${esc(h.ov != null ? Number(h.ov).toFixed(2) : "")}" placeholder="rule"></td></tr>`).join("")}</tbody></table></div>
+            <div class="dfoot"><span class="small muted">${K.hits.length} shown</span><button class="mini primary" type="button" data-wk-ovsave="${esc(c.id)}"${K.busy ? " disabled" : ""}>${K.busy === "ov" ? "Saving…" : "Save hand-set prices & push"}</button></div>` : ""}` : ""}</div>`;
+    }).join("");
+    // build a catalog for an account that doesn't have its own yet
+    const own = new Set(K.list.map(c => c.loc));
+    const locs = S.acc ? (S.acc.companies || []).flatMap(c => c.locations.map(l => ({ c, l }))).filter(x => !own.has(x.l.id)) : null;
+    const build = `<div class="panel"><div class="panel-head"><h2>New catalog for an account</h2></div>
+      ${!locs ? `<button class="mini" type="button" data-wk-loadacc>Load accounts from Shopify</button>` : !locs.length ? `<p class="small muted">Every account location already has its own catalog.</p>` : `<div class="pmgrid">
+        <label class="stack">Account<select class="inp" id="wk-bloc">${locs.map(x => `<option value="${esc(x.l.id)}" data-co="${esc(x.c.id)}" data-title="${esc(x.c.name)}">${esc(x.c.name)}${x.l.name !== x.c.name ? " — " + esc(x.l.name) : ""}${x.l.tier ? ` (now on ${esc(x.l.tier)})` : ""}</option>`).join("")}</select></label>
+        <label class="stack">Rule<select class="inp" id="wk-bmode"><option value="cost">Wholesale cost + %</option><option value="pct">% off retail</option></select></label>
+        <label class="stack">Percent<input class="inp num" id="wk-bval" inputmode="decimal" value="10"></label>
+        <label class="inline"><input type="checkbox" id="wk-bcap" checked> Cap at retail</label></div>
+        <div class="dfoot"><span class="small muted">Creates the catalog in Shopify with only products that have a wholesale price, pushes the prices, and takes the account off the shared tier catalogs. Brand / category filters: Edit after.</span>
+        <button class="mini primary" type="button" data-wk-build${K.busy ? " disabled" : ""}>${K.busy === "build" ? "Building…" : "Build catalog"}</button></div>`}</div>`;
+    return (cards || `<p class="small muted">No customer catalogs yet.</p>`) + build;
+  }
+  async function findHits(catalogId, handOnly) {
+    const q = ($("wk-q")?.value || "").trim(); K.q = q;
+    if (!handOnly && q.length < 2) { S.err = "Type at least 2 characters."; render(); S.err = null; return; }
+    const cond = handOnly ? "t.override_price is not null" : (() => { const x = JT.q("%" + q.replace(/[%_]/g, "") + "%"); return `(t.sku ilike ${x} or t.product_title ilike ${x})`; })();
+    try {
+      const r = await JT.run(`select t.variant_id::text as c0, t.product_title as c1, t.variant_title as c2, t.sku as c3, t.retail::text as c4, t.wholesale_cost::text as c5, t.rule_price::text as c6,
+          t.target_price::text as c7, t.price_source as c8, t.override_price::text as c9 from jt.v_b2b_target t where t.catalog_id = ${JT.q(catalogId)} and ${cond} order by t.product_title, t.variant_title limit 200`, true);
+      K.hits = r.map(x => ({ id: val(x, 0), title: val(x, 1), vt: val(x, 2), sku: val(x, 3), retail: val(x, 4), cost: val(x, 5), rule: val(x, 6), target: val(x, 7), src: val(x, 8), ov: val(x, 9) }));
+    } catch (e) { S.err = msg(e); }
+    render(); S.err = null;
+  }
+  async function wsDo(busy, body, okNote, after) {
+    if (S.busy || K.busy || C.busy) return; K.busy = busy; render();
+    try { const out = await call(body); if (!out || out.ok === false) throw { message: (out && out.error) || "That didn't work." }; S.note = typeof okNote === "function" ? okNote(out) : okNote; if (after) await after(out); }
+    catch (e) { S.err = msg(e); }
+    K.busy = ""; render(); S.err = null;
+  }
+  const pushNote = (p) => p ? ` Shopify: ${p.results ? p.results.map(r => r.error ? "error — " + r.error : `${r.prices_set} prices set, ${r.prices_removed} removed${r.products_added || r.products_removed ? `, ${r.products_added} products added, ${r.products_removed} removed` : ""}${r.failed ? `, ${r.failed} failed` : ""}`).join("; ") : `${p.prices_set ?? 0} prices set`}.` : "";
+
   const form = () => ({ tier_key: $("ws-tier")?.value, credit_limit_approved: ($("ws-credit")?.value || "").replace(/[$,\s]/g, ""), terms_approved: $("ws-terms")?.value,
     permit_verified: !!$("ws-permit")?.checked, tax_exempt: !!$("ws-tax")?.checked, review_notes: $("ws-notes")?.value || "" });
   async function act(kind, id) {
@@ -252,6 +396,48 @@
     const v = e.target.closest("[data-ws-view]"); if (v) { S.view = v.dataset.wsView; S.open = null; S.note = ""; if (S.view === "accounts" && !S.acc && !S.accLoading) loadAccounts(); else render(); return; }
     const as = e.target.closest("[data-ws-accsave]"); if (as) { saveAccount(as.dataset.wsAccsave); return; }
     const sp = e.target.closest("[data-ws-stmt]"); if (sp) { previewStatement(sp.dataset.wsStmt); return; }
+    // Costs
+    const wv = e.target.closest("[data-wc-vendor]"); if (wv) { C.vendor = wv.dataset.wcVendor; C.src = ""; C.q = ""; loadCosts(false); return; }
+    if (e.target.closest("[data-wc-go]")) { C.vendor = $("wc-vendor").value; C.src = $("wc-src").value; C.q = ($("wc-q").value || "").trim(); loadCosts(false); return; }
+    const wl = e.target.closest("[data-wc-lists]"); if (wl) {
+      const v = wl.dataset.wcLists, x = (C.sum || []).find(y => y.vendor === v);
+      if (!confirm(`Set the wholesale cost of ${x ? x.onList.toLocaleString() : "the"} ${v} products to the dealer price on ${v}'s newest uploaded price list?\n\nCheck that list is the regular dealer price list, not promo or close-out prices. Customers' prices change on the next push.`)) return;
+      (async () => { C.busy = "lists"; render(); try { const out = await call({ action: "ws_costs_from_lists", vendor: v }); if (!out || out.ok === false) throw { message: (out && out.error) || "Failed." };
+        S.note = `${v}: ${out.new} new and ${out.changed} changed wholesale costs from the price list (${out.same} already matched).`; } catch (er) { S.err = msg(er); }
+        C.busy = ""; await loadCostSummary(true); await loadCosts(true); S.err = null; })(); return;
+    }
+    if (e.target.closest("[data-wc-save]")) {
+      const rows = [...C.edits].filter(([, v]) => Number(v) > 0).map(([id, v]) => ({ variant_id: id, cost: Number(v) }));
+      if (!rows.length) return;
+      (async () => { C.busy = "save"; render(); try { const out = await call({ action: "ws_costs_save", rows }); if (!out || out.ok === false) throw { message: (out && out.error) || "Failed." };
+        S.note = `${out.saved} wholesale cost${out.saved === 1 ? "" : "s"} saved. Customers' prices update on the next push.`; C.edits.clear(); } catch (er) { S.err = msg(er); }
+        C.busy = ""; await loadCostSummary(true); await loadCosts(true); S.err = null; })(); return;
+    }
+    // Catalogs
+    const ko = e.target.closest("[data-wk-open]"); if (ko) { K.open = K.open === ko.dataset.wkOpen ? null : ko.dataset.wkOpen; K.hits = null; render(); return; }
+    const kp = e.target.closest("[data-wk-push]"); if (kp) { const id = kp.dataset.wkPush; wsDo("push:" + id, { action: "ws_sync", catalog_id: id }, (o) => "Pushed." + pushNote(o), () => loadCatalogs(true)); return; }
+    const ks = e.target.closest("[data-wk-save]"); if (ks) {
+      const id = ks.dataset.wkSave, box = ks.closest(".panel"), f = (k) => box.querySelector(`[data-wk-f="${k}"]`);
+      const body = { action: "ws_catalog_update", catalog_id: id, mode: f("mode").value, value: Number(f("value").value), cap_at_retail: f("cap").checked, limit_products: f("limit").checked,
+        vendors: [...f("vendors").selectedOptions].map(o => o.value), product_types: [...f("types").selectedOptions].map(o => o.value) };
+      if (!(body.value >= 0)) { S.err = "Percent must be a number."; render(); S.err = null; return; }
+      wsDo("save:" + id, body, (o) => "Saved." + pushNote(o.push), () => loadCatalogs(true)); return;
+    }
+    const kf = e.target.closest("[data-wk-find]"); if (kf) { findHits(kf.dataset.wkFind, false); return; }
+    const kh = e.target.closest("[data-wk-hand]"); if (kh) { findHits(kh.dataset.wkHand, true); return; }
+    const kv = e.target.closest("[data-wk-ovsave]"); if (kv) {
+      const id = kv.dataset.wkOvsave, rows = [...document.querySelectorAll("[data-wk-ov]")].filter(i => i.value.trim() !== (i.dataset.wkWas ? Number(i.dataset.wkWas).toFixed(2) : ""))
+        .map(i => ({ variant_id: i.dataset.wkOv, price: i.value.trim().replace(/[$,]/g, "") }));
+      if (!rows.length) { S.note = "Nothing changed."; render(); return; }
+      wsDo("ov", { action: "ws_override_set", catalog_id: id, rows }, (o) => `${rows.length} hand-set price${rows.length === 1 ? "" : "s"} saved.` + pushNote(o.push), async () => { await findHits(id, true); await loadCatalogs(true); }); return;
+    }
+    if (e.target.closest("[data-wk-loadacc]")) { loadAccounts().then(() => { S.view = "catalogs"; render(); }); return; }
+    if (e.target.closest("[data-wk-build]")) {
+      const sel = $("wk-bloc"), o = sel.selectedOptions[0]; if (!o) return;
+      const body = { action: "ws_build", location_id: sel.value, company_id: o.dataset.co, title: o.dataset.title, mode: $("wk-bmode").value, value: Number($("wk-bval").value), cap_at_retail: $("wk-bcap").checked, limit_products: true };
+      if (!confirm(`Build ${body.title}'s own catalog (${body.mode === "pct" ? body.value + "% off retail" : "wholesale cost + " + body.value + "%"}) in Shopify and take them off the shared tier catalogs?`)) return;
+      wsDo("build", body, (out) => `${body.title}: catalog built — ${out.prices_set ?? 0} prices, ${out.products_added ?? 0} products${out.off_tiers && out.off_tiers.length ? `; taken off ${out.off_tiers.join(", ")}` : ""}.`, () => loadCatalogs(true)); return;
+    }
     if (e.target.closest("[data-ws-stmt-all]") || e.target.closest("[data-ws-stmt-test]")) {
       const test = !!e.target.closest("[data-ws-stmt-test]"), to = ($("ws-testto")?.value || "").trim();
       const ids = (S.acc.companies || []).filter(c => c.open > 0).map(c => c.id);
@@ -262,8 +448,14 @@
     if (e.target.closest("[data-ws-accload]")) { loadAccounts(); return; }
     const c = e.target.closest("[data-ws-cert]"); if (c) { openCert(c.dataset.wsCert); return; }
     const a = e.target.closest("[data-ws-act]"); if (a) { act(a.dataset.wsAct, S.open); return; }
-    if (e.target.closest("[data-ws-refresh]")) { S.note = ""; if (S.view === "accounts") loadAccounts(); load(true); return; }
+    if (e.target.closest("[data-ws-refresh]")) { S.note = ""; if (S.view === "accounts") loadAccounts(); if (S.view === "costs") { loadCostSummary(true).then(() => loadCosts(true)); } if (S.view === "catalogs") loadCatalogs(true); load(true); return; }
     const row = e.target.closest("[data-ws-open]"); if (row && !e.target.closest("a,button,input,select,textarea")) { S.open = S.open === row.dataset.wsOpen ? null : row.dataset.wsOpen; render(); }
+  });
+  $("tab-wholesale").addEventListener("input", (e) => {
+    const i = e.target.closest("[data-wc-cost]"); if (!i) return;
+    const r = (C.rows || []).find(x => x.id === i.dataset.wcCost), was = r && r.cost != null ? Number(r.cost).toFixed(2) : "", v = i.value.trim().replace(/[$,]/g, "");
+    if (v === was || v === "") C.edits.delete(i.dataset.wcCost); else C.edits.set(i.dataset.wcCost, v);
+    const b = document.querySelector("[data-wc-save]"); if (b) { b.disabled = !C.edits.size; b.textContent = `Save ${C.edits.size || ""} change${C.edits.size === 1 ? "" : "s"}`; }
   });
   window.wsShow = () => { if (S.rows == null) load(false); else render(); };
   setTimeout(() => load(false), 4000);            // the count on the tab button
