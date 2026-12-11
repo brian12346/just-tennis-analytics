@@ -25,7 +25,7 @@
 //   ws_costs_save {rows: [{variant_id, cost, note?}]}           -> wholesale cost (jt.b2b_costs, source manual)
 //   ws_costs_from_lists {vendor}                                 -> wholesale cost from the newest vendor price list
 //   ws_vendor_discount {vendor, pct (null = remove)}             -> brand knob: wholesale cost = Shopify cost / (1 - pct%) where no list/hand-set
-//   ws_catalog_update {catalog_id, mode?, value?, vendors?, product_types?, cap_at_retail?, limit_products?, title?, push?}
+//   ws_catalog_update {catalog_id, mode?, value?, vendors?, product_types?, cap_at_retail?, limit_products?, title?, brand_rules?: [{vendor, mode, value|""}], push?}
 //   ws_override_set {catalog_id, rows: [{variant_id, price ("" = clear), note?}], push?}
 //   ws_sync {catalog_id?}                                        -> push to Shopify now (jt-pricelist sync)
 //   ws_build {location_id, company_id?, title, mode, value, vendors?, product_types?, cap_at_retail?, limit_products?}
@@ -529,8 +529,8 @@ Deno.serve(async (req) => {
     }
     if (b.action === "ws_costs_from_lists") return json({ ok: true, ...(await rpc("jt_b2b_costs_from_lists", { p_vendor: b.vendor || null, p_who: who })) });
     if (b.action === "ws_catalog_update") {
-      const p: Record<string, unknown> = { catalog_id: b.catalog_id };
-      for (const k of ["title", "mode", "value", "vendors", "product_types", "cap_at_retail", "limit_products"]) if (k in b) p[k] = b[k];
+      const p: Record<string, unknown> = { catalog_id: b.catalog_id, who };
+      for (const k of ["title", "mode", "value", "vendors", "product_types", "cap_at_retail", "limit_products", "brand_rules"]) if (k in b) p[k] = b[k];
       await rpc("jt_b2b_catalog_update", { p });
       return json({ ok: true, push: b.push === false ? null : await pricelist({ action: "sync", catalog_id: b.catalog_id }) });
     }

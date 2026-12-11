@@ -296,12 +296,13 @@
             coalesce(array_to_json(c.product_types), '[]'::json)::text as c5, c.cap_at_retail::text as c6, c.limit_products::text as c7, c.active::text as c8,
             c.synced_at::text as c9, c.location_id as c10, c.company_id as c11,
             (select count(*) from jt.b2b_pushed p where p.catalog_id = c.catalog_id and p.live)::text as c12,
-            (select count(*) from jt.b2b_overrides o where o.catalog_id = c.catalog_id and o.live)::text as c13
+            (select count(*) from jt.b2b_overrides o where o.catalog_id = c.catalog_id and o.live)::text as c13,
+            (select coalesce(jsonb_agg(jsonb_build_object('v', b.vendor, 'm', b.mode, 'x', b.value) order by b.vendor), '[]') from jt.b2b_catalog_brand_rules b where b.catalog_id = c.catalog_id)::text as c14
           from jt.b2b_catalogs c order by c.title`, refresh, 30000),
         K.opts ? Promise.resolve(null) : JT.run(`select coalesce(jsonb_agg(distinct vendor) filter (where coalesce(vendor, '') <> ''), '[]')::text as c0,
             coalesce(jsonb_agg(distinct product_type) filter (where coalesce(product_type, '') <> ''), '[]')::text as c1 from jt.variants where status = 'ACTIVE' and removed_at is null`, refresh, 3600000)]);
       K.list = r.map(x => ({ id: val(x, 0), title: val(x, 1), mode: val(x, 2), value: +val(x, 3), vendors: JSON.parse(val(x, 4) || "[]"), types: JSON.parse(val(x, 5) || "[]"),
-        cap: val(x, 6) === "true", limit: val(x, 7) === "true", active: val(x, 8) === "true", synced: val(x, 9), loc: val(x, 10), co: val(x, 11), prices: +val(x, 12), hand: +val(x, 13) }));
+        cap: val(x, 6) === "true", limit: val(x, 7) === "true", active: val(x, 8) === "true", synced: val(x, 9), loc: val(x, 10), co: val(x, 11), prices: +val(x, 12), hand: +val(x, 13), brands: (() => { try { return JSON.parse(val(x, 14) || "[]"); } catch (_) { return []; } })() }));
       if (o) K.opts = { vendors: JSON.parse(val(o[0], 0)).sort(), types: JSON.parse(val(o[0], 1)).sort() };
       K.err = null;
     } catch (e) { K.err = msg(e); K.list = K.list || []; }
@@ -318,12 +319,19 @@
           · ${c.cap ? "capped at retail" : "not capped"} · ${c.limit ? "only products with a wholesale price" : "all products"} · ${c.prices.toLocaleString()} prices in Shopify${c.hand ? ` · ${c.hand} hand-set` : ""}${c.synced ? ` · pushed ${esc(when(c.synced))}` : ""}${c.active ? "" : " · <b>inactive</b>"}</span></div>
         <span class="dbtns"><button class="mini" type="button" data-wk-push="${esc(c.id)}"${K.busy ? " disabled" : ""}>${K.busy === "push:" + c.id ? "Pushing…" : "Push now"}</button><button class="mini" type="button" data-wk-open="${esc(c.id)}">${open ? "Close" : "Edit"}</button></span></div>
         ${open ? `<div class="pmgrid">
-          <label class="stack">Rule<select class="inp" data-wk-f="mode"><option value="cost"${c.mode === "cost" ? " selected" : ""}>Wholesale cost + %</option><option value="pct"${c.mode === "pct" ? " selected" : ""}>% off retail</option></select></label>
+          <label class="stack">Rule<select class="inp" data-wk-f="mode"><option value="cost"${c.mode === "cost" ? " selected" : ""}>Dealer price + % (negative = below)</option><option value="pct"${c.mode === "pct" ? " selected" : ""}>% off retail</option></select></label>
           <label class="stack">Percent<input class="inp num" data-wk-f="value" inputmode="decimal" value="${esc(String(c.value))}"></label>
           <label class="inline"><input type="checkbox" data-wk-f="cap"${c.cap ? " checked" : ""}> Cap at retail (never above the store price)</label>
           <label class="inline"><input type="checkbox" data-wk-f="limit"${c.limit ? " checked" : ""}> Only show products with a wholesale price</label></div>
           <div class="pmgrid"><label class="stack">Brands (none = all)<select class="inp" data-wk-f="vendors" multiple size="8">${opts.vendors.map(v => `<option${c.vendors.includes(v) ? " selected" : ""}>${esc(v)}</option>`).join("")}</select></label>
           <label class="stack">Categories (none = all)<select class="inp" data-wk-f="types" multiple size="8">${opts.types.map(v => `<option${c.types.includes(v) ? " selected" : ""}>${esc(v)}</option>`).join("")}</select></label></div>
+          <h4 style="margin:12px 0 4px">By brand <span class="small muted">— overrides the rule above for that brand (e.g. pass on part of the Wilson margin, plain dealer price on Yonex). Blank % = remove.</span></h4>
+          <table class="small"><thead><tr><th class="l">Brand</th><th class="l">Rule</th><th>%</th></tr></thead><tbody>
+          ${[...c.brands, { v: "", m: "cost", x: null }].map((b, i) => `<tr data-wk-br="${i}">
+            <td class="l">${b.v ? `<b data-wk-brv>${esc(b.v)}</b>` : `<select class="inp" data-wk-brv><option value="">+ add brand…</option>${opts.vendors.filter(v => !c.brands.some(y => y.v === v)).map(v => `<option>${esc(v)}</option>`).join("")}</select>`}</td>
+            <td class="l"><select class="inp" data-wk-brm><option value="cost"${b.m === "cost" ? " selected" : ""}>% off dealer price</option><option value="pct"${b.m === "pct" ? " selected" : ""}>% off retail</option></select></td>
+            <td><input class="inp num" data-wk-brx inputmode="decimal" style="width:64px" value="${b.x == null ? "" : esc(String(b.m === "cost" ? -Number(b.x) : Number(b.x)))}"></td></tr>`).join("")}
+          </tbody></table>
           <div class="dfoot"><span class="small muted">Saving pushes the changes to Shopify right away (only prices that differ).</span><button class="mini primary" type="button" data-wk-save="${esc(c.id)}"${K.busy ? " disabled" : ""}>${K.busy === "save:" + c.id ? "Saving…" : "Save & push"}</button></div>
           <h3 class="psec">Hand-set prices <span class="small muted">— always win over the rule; clear the box to go back to the rule</span></h3>
           <div class="row"><input class="inp" id="wk-q" type="search" placeholder="SKU or product" value="${esc(K.q)}" style="width:240px"><button class="mini" type="button" data-wk-find="${esc(c.id)}">Find</button><button class="mini" type="button" data-wk-hand="${esc(c.id)}">Show hand-set</button></div>
@@ -438,7 +446,11 @@
       const id = ks.dataset.wkSave, box = ks.closest(".panel"), f = (k) => box.querySelector(`[data-wk-f="${k}"]`);
       const body = { action: "ws_catalog_update", catalog_id: id, mode: f("mode").value, value: Number(f("value").value), cap_at_retail: f("cap").checked, limit_products: f("limit").checked,
         vendors: [...f("vendors").selectedOptions].map(o => o.value), product_types: [...f("types").selectedOptions].map(o => o.value) };
-      if (!(body.value >= 0)) { S.err = "Percent must be a number."; render(); S.err = null; return; }
+      if (!Number.isFinite(body.value)) { S.err = "Percent must be a number."; render(); S.err = null; return; }
+      body.brand_rules = [...box.querySelectorAll("[data-wk-br]")].map(tr => {
+        const ve = tr.querySelector("[data-wk-brv]"), v = ve.tagName === "SELECT" ? ve.value : ve.textContent, m = tr.querySelector("[data-wk-brm]").value, raw = tr.querySelector("[data-wk-brx]").value.trim();
+        return v ? { vendor: v, mode: m, value: raw === "" ? "" : (m === "cost" ? -Number(raw) : Number(raw)) } : null; }).filter(Boolean);
+      if (body.brand_rules.some(r => r.value !== "" && !Number.isFinite(r.value))) { S.err = "Brand % must be a number."; render(); S.err = null; return; }
       wsDo("save:" + id, body, (o) => "Saved." + pushNote(o.push), () => loadCatalogs(true)); return;
     }
     const kf = e.target.closest("[data-wk-find]"); if (kf) { findHits(kf.dataset.wkFind, false); return; }
