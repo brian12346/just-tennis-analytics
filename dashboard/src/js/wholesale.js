@@ -223,24 +223,26 @@
   // ---------- Costs: the wholesale cost per product (jt.b2b_costs) — the brand's dealer price, not what we paid after a deal.
   // Customer catalogs on "cost + N%" are priced from it. Estimates (from Shopify cost) are shaded; a vendor's newest
   // price list (Discontinued › Vendor pricelists) can replace them in one click, after a preview of how many change.
-  const SRC = { vendor_list: "Price list", manual: "Set by hand", shopify: "Estimate (Shopify cost)", sibling: "Estimate (other size)", po: "Estimate (PO)" };
+  const SRC = { vendor_list: "Price list", manual: "Set by hand", shopify: "Estimate (Shopify cost)", vendor_discount: "Brand discount", sibling: "Estimate (other size)", po: "Estimate (PO)" };
   const C = { vendor: "", src: "est", q: "", rows: null, sum: null, busy: "", err: null, edits: new Map() };
   async function loadCostSummary(refresh) {
     try {
       const r = await JT.run(`with lc as (select distinct on (r.variant_id) r.variant_id from jt.vendor_price_rows r where r.variant_id is not null and r.cost > 0)
         select v.vendor as c0, count(*)::text as c1, count(k.variant_id) filter (where k.source = 'vendor_list')::text as c2,
-          count(k.variant_id) filter (where k.source = 'manual')::text as c3, count(k.variant_id) filter (where k.source not in ('vendor_list', 'manual'))::text as c4,
-          count(*) filter (where k.variant_id is null)::text as c5, count(lc.variant_id) filter (where coalesce(k.source, '') <> 'vendor_list')::text as c6
+          count(k.variant_id) filter (where k.source = 'manual')::text as c3, count(k.variant_id) filter (where k.source not in ('vendor_list', 'manual', 'vendor_discount'))::text as c4,
+          count(*) filter (where k.variant_id is null)::text as c5, count(lc.variant_id) filter (where coalesce(k.source, '') <> 'vendor_list')::text as c6,
+          max(d.discount_pct)::text as c7, max(g.suggested_pct)::text as c8, max(g.n)::text as c9, count(k.variant_id) filter (where k.source = 'vendor_discount')::text as c10
         from jt.variants v left join jt.b2b_costs k using (variant_id) left join lc using (variant_id)
+          left join jt.b2b_vendor_discounts d on d.vendor = v.vendor left join jt.v_b2b_vendor_discount_suggest g on g.vendor = v.vendor
         where v.status = 'ACTIVE' and v.removed_at is null and v.price > 0 and coalesce(v.vendor, '') <> '' group by 1 order by count(*) desc`, refresh, 120000);
-      C.sum = r.map(x => ({ vendor: val(x, 0), n: +val(x, 1), list: +val(x, 2), manual: +val(x, 3), est: +val(x, 4), none: +val(x, 5), onList: +val(x, 6) }));
+      C.sum = r.map(x => ({ vendor: val(x, 0), n: +val(x, 1), list: +val(x, 2), manual: +val(x, 3), est: +val(x, 4), none: +val(x, 5), onList: +val(x, 6), disc: val(x, 7), sugg: val(x, 8), suggN: +val(x, 9) || 0, byDisc: +val(x, 10) || 0 }));
     } catch (e) { C.err = msg(e); C.sum = C.sum || []; }
   }
   async function loadCosts(refresh) {
     C.rows = null; render();
     const where = ["v.status = 'ACTIVE'", "v.removed_at is null", "v.price > 0"];
     if (C.vendor) where.push(`v.vendor = ${JT.q(C.vendor)}`);
-    if (C.src === "est") where.push("k.source not in ('vendor_list', 'manual')"); else if (C.src === "none") where.push("k.variant_id is null");
+    if (C.src === "est") where.push("k.source not in ('vendor_list', 'manual', 'vendor_discount')"); else if (C.src === "none") where.push("k.variant_id is null");
     else if (C.src) where.push(`k.source = ${JT.q(C.src)}`);
     if (C.q) { const q = JT.q("%" + C.q.replace(/[%_]/g, "") + "%"); where.push(`(v.sku ilike ${q} or v.product_title ilike ${q} or v.variant_title ilike ${q})`); }
     try {
@@ -255,16 +257,20 @@
   }
   function costsHtml() {
     if (!C.sum) { if (!C.loading) { C.loading = true; loadCostSummary(false).then(() => { C.loading = false; loadCosts(false); }); } return `<p class="skel">Loading wholesale costs…</p>`; }
-    const tot = C.sum.reduce((a, x) => ({ n: a.n + x.n, list: a.list + x.list, manual: a.manual + x.manual, est: a.est + x.est, none: a.none + x.none }), { n: 0, list: 0, manual: 0, est: 0, none: 0 });
-    const sum = `<p class="small muted">Wholesale cost = the brand's dealer price (not a deal price). ${tot.list.toLocaleString()} from a price list · ${tot.manual.toLocaleString()} set by hand ·
+    const tot = C.sum.reduce((a, x) => ({ n: a.n + x.n, list: a.list + x.list, manual: a.manual + x.manual, est: a.est + x.est, none: a.none + x.none, disc: a.disc + x.byDisc }), { n: 0, list: 0, manual: 0, est: 0, none: 0, disc: 0 });
+    const sum = `<p class="small muted">Wholesale cost = the brand's dealer price (not a deal price). ${tot.list.toLocaleString()} from a price list · ${tot.manual.toLocaleString()} set by hand · ${tot.disc.toLocaleString()} from a brand discount ·
         <b>${tot.est.toLocaleString()} estimates</b> · ${tot.none.toLocaleString()} with none (not offered on cost-plus catalogs).</p>
-      <div class="tbl-wrap" style="max-height:260px"><table><thead><tr><th class="l">Brand</th><th>Products</th><th>Price list</th><th>By hand</th><th>Estimate</th><th>None</th><th class="l">Newest price list</th></tr></thead><tbody>${C.sum.filter(x => x.est || x.list || x.manual).slice(0, 40).map(x => `
+      <div class="tbl-wrap" style="max-height:260px"><table><thead><tr><th class="l">Brand</th><th>Products</th><th>Price list</th><th>By hand</th><th>Estimate</th><th>None</th><th class="l" title="Your cost is this % below the brand's dealer price. Products with no price list or hand-set cost get wholesale cost = your Shopify cost ÷ (1 − %). Re-applied nightly.">My discount off dealer price</th><th class="l">Newest price list</th></tr></thead><tbody>${C.sum.filter(x => x.est || x.list || x.manual || x.byDisc).slice(0, 40).map(x => `
         <tr><td class="l"><button class="linkbtn" type="button" data-wc-vendor="${esc(x.vendor)}">${esc(x.vendor)}</button></td><td>${x.n.toLocaleString()}</td><td>${x.list.toLocaleString()}</td><td>${x.manual.toLocaleString()}</td>
         <td class="${x.est ? "warnt" : ""}">${x.est.toLocaleString()}</td><td>${x.none.toLocaleString()}</td>
+        <td class="l" style="white-space:nowrap"><input class="inp" type="number" min="0" max="89" step="0.5" style="width:64px" data-wc-disc-in="${esc(x.vendor)}" value="${x.disc != null && x.disc !== "" ? esc(String(+x.disc)) : ""}" placeholder="${x.sugg != null && x.sugg !== "" && +x.sugg > 0 ? esc(String(+x.sugg)) : "%"}">%
+          <button class="mini" type="button" data-wc-disc="${esc(x.vendor)}"${C.busy ? " disabled" : ""}>${x.disc ? "Update" : "Apply"}</button>
+          ${x.byDisc ? `<span class="small muted">${x.byDisc.toLocaleString()} priced</span>` : ""}
+          ${x.sugg != null && x.sugg !== "" ? `<br><span class="small muted">measured ${(+x.sugg).toFixed(1)}% on ${x.suggN.toLocaleString()} price-list items</span>` : ""}</td>
         <td class="l">${x.onList ? `<button class="mini" type="button" data-wc-lists="${esc(x.vendor)}"${C.busy ? " disabled" : ""}>Use price list for ${x.onList.toLocaleString()}</button>` : `<span class="small muted">no list uploaded</span>`}</td></tr>`).join("")}</tbody></table></div>`;
     const vendors = C.sum.map(x => x.vendor);
     const filt = `<div class="filters" style="margin-top:12px"><label>Brand <select class="inp" id="wc-vendor"><option value="">All</option>${vendors.map(v => `<option${v === C.vendor ? " selected" : ""}>${esc(v)}</option>`).join("")}</select></label>
-      <label>Cost <select class="inp" id="wc-src">${[["est", "Estimates"], ["vendor_list", "From a price list"], ["manual", "Set by hand"], ["none", "No cost"], ["", "All"]].map(([k, t]) => `<option value="${k}"${k === C.src ? " selected" : ""}>${t}</option>`).join("")}</select></label>
+      <label>Cost <select class="inp" id="wc-src">${[["est", "Estimates"], ["vendor_discount", "From brand discount"], ["vendor_list", "From a price list"], ["manual", "Set by hand"], ["none", "No cost"], ["", "All"]].map(([k, t]) => `<option value="${k}"${k === C.src ? " selected" : ""}>${t}</option>`).join("")}</select></label>
       <input class="inp" id="wc-q" type="search" placeholder="SKU or product" value="${esc(C.q)}" style="width:220px">
       <button class="mini" type="button" data-wc-go>Show</button>
       <button class="mini primary" type="button" data-wc-save${C.edits.size && !C.busy ? "" : " disabled"}>${C.busy === "save" ? "Saving…" : `Save ${C.edits.size || ""} change${C.edits.size === 1 ? "" : "s"}`}</button></div>`;
@@ -399,6 +405,18 @@
     // Costs
     const wv = e.target.closest("[data-wc-vendor]"); if (wv) { C.vendor = wv.dataset.wcVendor; C.src = ""; C.q = ""; loadCosts(false); return; }
     if (e.target.closest("[data-wc-go]")) { C.vendor = $("wc-vendor").value; C.src = $("wc-src").value; C.q = ($("wc-q").value || "").trim(); loadCosts(false); return; }
+    const wd = e.target.closest("[data-wc-disc]"); if (wd) {
+      const v = wd.dataset.wcDisc, inp = [...document.querySelectorAll("[data-wc-disc-in]")].find(i => i.dataset.wcDiscIn === v);
+      const raw = inp ? inp.value.trim() : "", x = (C.sum || []).find(y => y.vendor === v);
+      if (raw !== "" && !(Number(raw) >= 0 && Number(raw) < 90)) { S.err = "Discount must be 0–89%."; render(); return; }
+      const n = x ? x.est + x.byDisc : 0;
+      const q = raw === "" ? `Remove the ${v} discount? Those ${x ? x.byDisc.toLocaleString() : ""} wholesale costs go back to your Shopify cost.`
+        : `Set ${v} wholesale cost = your Shopify cost ÷ (1 − ${raw}%) for about ${n.toLocaleString()} products with no price list or hand-set cost?\n\nExample: cost $70 → wholesale $${(70 / (1 - Number(raw) / 100)).toFixed(2)}.\nCost-plus customers (e.g. Westwood) are priced from this, so their prices change on the next push (~3:15 AM).`;
+      if (!confirm(q)) return;
+      (async () => { C.busy = "disc"; render(); try { const out = await call({ action: "ws_vendor_discount", vendor: v, pct: raw === "" ? null : Number(raw) }); if (!out || out.ok === false) throw { message: (out && out.error) || "Failed." };
+        S.note = raw === "" ? `${v}: discount removed, ${out.changed} costs back to Shopify cost.` : `${v}: ${raw}% off dealer price — ${out.new} new and ${out.changed} changed wholesale costs.`; } catch (er) { S.err = msg(er); }
+        C.busy = ""; await loadCostSummary(true); await loadCosts(true); })(); return;
+    }
     const wl = e.target.closest("[data-wc-lists]"); if (wl) {
       const v = wl.dataset.wcLists, x = (C.sum || []).find(y => y.vendor === v);
       if (!confirm(`Set the wholesale cost of ${x ? x.onList.toLocaleString() : "the"} ${v} products to the dealer price on ${v}'s newest uploaded price list?\n\nCheck that list is the regular dealer price list, not promo or close-out prices. Customers' prices change on the next push.`)) return;

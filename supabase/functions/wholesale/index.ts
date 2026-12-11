@@ -24,6 +24,7 @@
 // Per-customer catalogs (Dec 10; tables from the Shopify session, pushed by edge function jt-pricelist):
 //   ws_costs_save {rows: [{variant_id, cost, note?}]}           -> wholesale cost (jt.b2b_costs, source manual)
 //   ws_costs_from_lists {vendor}                                 -> wholesale cost from the newest vendor price list
+//   ws_vendor_discount {vendor, pct (null = remove)}             -> brand knob: wholesale cost = Shopify cost / (1 - pct%) where no list/hand-set
 //   ws_catalog_update {catalog_id, mode?, value?, vendors?, product_types?, cap_at_retail?, limit_products?, title?, push?}
 //   ws_override_set {catalog_id, rows: [{variant_id, price ("" = clear), note?}], push?}
 //   ws_sync {catalog_id?}                                        -> push to Shopify now (jt-pricelist sync)
@@ -252,7 +253,7 @@ const OPEN_Q = `query($after: String) { orders(first: 100, after: $after, query:
 async function accounts() {
   const { data: tiers } = await admin.rpc("jt_wholesale_get", { p_id: "00000000-0000-0000-0000-000000000000" });
   const tierList = (tiers?.tiers || []).filter((t: any) => t.active);
-  const byCat = new Map(tierList.map((t: any) => [t.catalog_id, t]));
+  const byCat = new Map(tierList.filter((t: any) => t.catalog_id).map((t: any) => [t.catalog_id, t]));
   const companies: any[] = []; let after: string | null = null;
   for (let i = 0; i < 10; i++) {
     const d = await gql(ACCOUNTS_Q, { after });
@@ -296,6 +297,7 @@ async function accountSet(b: any, who: string) {
   if ("tier_key" in b) {
     const want = tiers.find((t: any) => t.key === b.tier_key) || null;
     if (b.tier_key && !want) throw new Error("Unknown tier.");
+    if (want && !want.catalog_id) throw new Error(`${want.label} has no shared catalog — set this customer's rule on Wholesale › Catalogs (or New catalog for an account).`);
     const cur = await gql(`query($l: ID!) { companyLocation(id: $l) { catalogs(first: 20) { nodes { id } } } }`, { l: b.location_id });
     const on = new Set(cur.companyLocation.catalogs.nodes.map((x: any) => x.id));
     for (const t of tiers) if (on.has(t.catalog_id) && t.key !== want?.key) {
@@ -519,6 +521,11 @@ Deno.serve(async (req) => {
       const rows = (b.rows || []).filter((r: any) => r && r.variant_id && Number(r.cost) > 0).slice(0, 5000)
         .map((r: any) => ({ variant_id: String(r.variant_id), cost: Number(r.cost), note: r.note ?? null }));
       return json({ ok: true, saved: await rpc("jt_b2b_cost_set", { p_rows: rows, p_who: who, p_source: "manual" }) });
+    }
+    if (b.action === "ws_vendor_discount") {
+      const pct = b.pct === "" || b.pct == null ? null : Number(b.pct);
+      if (pct != null && !(pct >= 0 && pct < 90)) return json({ ok: false, error: "Discount must be 0–89%." });
+      return json({ ok: true, ...(await rpc("jt_b2b_vendor_discount_set", { p_vendor: String(b.vendor || ""), p_pct: pct, p_who: who })) });
     }
     if (b.action === "ws_costs_from_lists") return json({ ok: true, ...(await rpc("jt_b2b_costs_from_lists", { p_vendor: b.vendor || null, p_who: who })) });
     if (b.action === "ws_catalog_update") {
