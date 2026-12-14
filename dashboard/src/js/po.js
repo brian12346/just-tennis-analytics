@@ -1905,7 +1905,7 @@
             <div class="po2-title"><h2>${ed.id ? `<button class="hlink" data-hedit="pe-po" title="Edit the PO number">${esc(ed.po || "#" + ed.id)}</button>` : "New purchase order"}</h2>${ed.id ? `<button class="po2-link" data-pact="copy-link" aria-label="Copy a link to this PO" title="Copy a link to this PO (needs a Seller Sage sign-in)"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg></button>` : ""}${appr}</div>
           </div>
           <div class="po2-hr"><span class="steps six seven">${steps}</span>
-            <span class="dbtns">${ed.id && ["received", "qb_ready"].includes(ed.status) && !ed.recv ? `<button class="btn primary" data-pact="next-stage" ${S.busy ? "disabled" : ""}>${NEXT[ed.status][1]}</button>` : ""}${ed.dirty ? `<button class="btn" data-pact="revert" ${S.busy ? "disabled" : ""} title="${ed.id ? "Throw away the changes since the last save" : "Throw away this new order"}">${ed.id ? "Discard changes" : "Discard"}</button>` : ""}<button class="btn ${(ed.dirty || !ed.id) && !draftActs(ed) ? "primary" : ""}" data-pact="save" ${S.busy || (!ed.dirty && ed.id) || ed.recv ? "disabled" : ""} title="Save this purchase order (⌘S / Ctrl+S)">${S.busy === "Saving…" ? "Saving…" : ed.dirty || !ed.id ? "Save" : "Saved"}</button>${draftActs(ed)}</span></div>
+            <span class="dbtns">${ed.id && ["received", "qb_ready"].includes(ed.status) && !ed.recv ? `<button class="btn primary" data-pact="next-stage" ${S.busy ? "disabled" : ""}>${NEXT[ed.status][1]}</button>` : ""}${ed.dirty ? `<button class="btn" data-pact="revert" ${S.busy ? "disabled" : ""} title="${ed.id ? "Throw away the changes since the last save" : "Throw away this new order"}">${ed.id ? "Discard changes" : "Discard"}</button>` : ""}<button class="btn ${(ed.dirty || !ed.id) && !draftActs(ed) ? "primary" : ""}" data-pact="save" ${S.busy || (!ed.dirty && ed.id) || ed.recv ? "disabled" : ""} title="Save this purchase order (⌘S / Ctrl+S)">${S.busy === "Saving…" ? "Saving…" : ed.dirty || !ed.id ? "Save" : "Saved"}</button>${draftActs(ed)}${delAct(ed)}</span></div>
         </div>
         ${ed.id ? "" : headStrip(ed, ro, both)}
       </div>
@@ -2519,6 +2519,12 @@
       : `<button class="btn primary" data-pact="ready" ${busy} title="Done putting it together: saves it and shows it as Ready to approve">Ready to Order</button>`)
       + `<button class="btn ${ed.readyAt ? "primary" : ""}" data-pact="save-approve" ${busy} title="Saves it, approves it and marks it ordered: it moves to Ordered">Approve</button>`;
   }
+  // Dec 14, Brian: "we need a way to delete a PO in the case where the PO was created on accident". Only Draft/Ordered with no
+  // invoice (the server also refuses anything received, pushed to Shopify or in a prep shipment); a copy is kept in jt.prep_orders_deleted.
+  function delAct(ed) {
+    if (!ed.id || ed.recv || !["draft", "ordered"].includes(ed.status) || (ed.invoices || []).some(v => v.id && !v.isNew) || (ed.shipments || []).length || (ed.lines || []).some(l => l.received > 0)) return "";
+    return `<button class="btn" data-pact="delete-po" ${S.busy ? "disabled" : ""} title="Created by accident? Deletes this PO (a copy is kept so it can be restored)">Delete PO</button>`;
+  }
   // ---------- the conversation under a PO (Nov 2, Brian: "a conversation/chat below the order so we can explain oddities
   // or certain details"). jt.po_notes (migration 194); a message can be taken back by whoever wrote it. ----------
   const me = () => { const w = document.getElementById("whoami"); return (w && w.textContent.trim()) || "Claude dashboard"; };
@@ -3058,6 +3064,15 @@
       JT.po.moveInvoice(Number(iv.id), Number(to)).then(async () => { S.busy = ""; ed.leaveOk = true; S.ed = null; note("", ""); await loadOrders(true); await loadInvList(true); await openInvoice(iv.id); note("info", `Invoice ${esc(iv.no || "")} is on ${esc((S.ed && S.ed.vendor) || "")} ${esc(S.ed && S.ed.po ? poLabel(S.ed.po) : "")} now.`); })
         .catch(err => { S.busy = ""; render(); note("bad", "Couldn't add it: " + esc(JT.message(err))); }); return; }
     if (a === "save-next" || a === "next-stage") return goStage(NEXT[ed.status][0]);
+    if (a === "delete-po") {
+      const label = `${ed.vendor || "this vendor"} ${ed.po ? poLabel(ed.po) : "#" + ed.id}`;
+      if (!confirm(`Delete ${label}?\n\nUse this for a PO created by accident. Its ${ed.lines.length} line${ed.lines.length === 1 ? "" : "s"} and notes go with it (a copy is kept, so it can be restored).${ed.shopifyUrl ? "\n\nIt has a Shopify PO link — delete that PO in Shopify too." : ""}`)) return;
+      S.busy = "Deleting…"; render();
+      planCall("jt_po_delete", "jt.po_delete", { id: Number(ed.id), reason: "created by accident" }).then(async () => {
+        S.busy = ""; ed.dirty = false; ed.leaveOk = true; S.ed = null; await loadOrders(true); leave(); note("info", `Deleted ${esc(label)}.`);
+      }).catch(e => { S.busy = ""; render(); note("bad", esc(JT.message(e))); });
+      return;
+    }
     if (a === "ready" || a === "unready") {
       const on = a === "ready";
       (on && (ed.dirty || !ed.id) ? save(null) : Promise.resolve(ed.id)).then(async id => {
