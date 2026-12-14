@@ -2519,11 +2519,11 @@
       : `<button class="btn primary" data-pact="ready" ${busy} title="Done putting it together: saves it and shows it as Ready to approve">Ready to Order</button>`)
       + `<button class="btn ${ed.readyAt ? "primary" : ""}" data-pact="save-approve" ${busy} title="Saves it, approves it and marks it ordered: it moves to Ordered">Approve</button>`;
   }
-  // Dec 14, Brian: "we need a way to delete a PO in the case where the PO was created on accident". Only Draft/Ordered with no
-  // invoice (the server also refuses anything received, pushed to Shopify or in a prep shipment); a copy is kept in jt.prep_orders_deleted.
+  // Dec 14, Brian: "we need a way to delete a PO in the case where the PO was created on accident" — the Delete button
+  // was only at the bottom of the PO; now it's in the header. Same rule as before: nothing received.
   function delAct(ed) {
-    if (!ed.id || ed.recv || !["draft", "ordered"].includes(ed.status) || (ed.invoices || []).some(v => v.id && !v.isNew) || (ed.shipments || []).length || (ed.lines || []).some(l => l.received > 0)) return "";
-    return `<button class="btn" data-pact="delete-po" ${S.busy ? "disabled" : ""} title="Created by accident? Deletes this PO (a copy is kept so it can be restored)">Delete PO</button>`;
+    if (!ed.id || ed.recv || !PRE.includes(ed.status) || ed.lines.some(l => l.received > 0)) return "";
+    return `<button class="btn" data-pact="del" ${S.busy ? "disabled" : ""} title="Created by accident? Deletes this PO and its draft invoices (a copy is kept so it can be restored)">Delete PO</button>`;
   }
   // ---------- the conversation under a PO (Nov 2, Brian: "a conversation/chat below the order so we can explain oddities
   // or certain details"). jt.po_notes (migration 194); a message can be taken back by whoever wrote it. ----------
@@ -2628,7 +2628,6 @@
       return `<button class="btn" data-pact="rq-stop">Cancel</button><button class="btn primary" data-pact="rq-all" ${busy}>Save</button>`;
     const out = [];
     if (ed.id && PREV[ed.status]) out.push(`<button class="btn" data-pact="back">← Back to ${STAGE.get(PREV[ed.status]).toLowerCase()}</button>`);
-    if (ed.id && PRE.includes(ed.status) && !ed.lines.some(l => l.received > 0)) out.push(`<button class="btn" data-pact="del">Delete</button>`);
     // a draft's Save / Ready to Order / Approve are in the header, next to Save (draftActs). No "Save & mark ordered"
     // down here (Brian, Oct 29); the stage track in the header still moves an order along.
     // each invoice still to receive: a button that opens it ready to receive (from any view; on its own view the
@@ -3064,15 +3063,6 @@
       JT.po.moveInvoice(Number(iv.id), Number(to)).then(async () => { S.busy = ""; ed.leaveOk = true; S.ed = null; note("", ""); await loadOrders(true); await loadInvList(true); await openInvoice(iv.id); note("info", `Invoice ${esc(iv.no || "")} is on ${esc((S.ed && S.ed.vendor) || "")} ${esc(S.ed && S.ed.po ? poLabel(S.ed.po) : "")} now.`); })
         .catch(err => { S.busy = ""; render(); note("bad", "Couldn't add it: " + esc(JT.message(err))); }); return; }
     if (a === "save-next" || a === "next-stage") return goStage(NEXT[ed.status][0]);
-    if (a === "delete-po") {
-      const label = `${ed.vendor || "this vendor"} ${ed.po ? poLabel(ed.po) : "#" + ed.id}`;
-      if (!confirm(`Delete ${label}?\n\nUse this for a PO created by accident. Its ${ed.lines.length} line${ed.lines.length === 1 ? "" : "s"} and notes go with it (a copy is kept, so it can be restored).${ed.shopifyUrl ? "\n\nIt has a Shopify PO link — delete that PO in Shopify too." : ""}`)) return;
-      S.busy = "Deleting…"; render();
-      planCall("jt_po_delete", "jt.po_delete", { id: Number(ed.id), reason: "created by accident" }).then(async () => {
-        S.busy = ""; ed.dirty = false; ed.leaveOk = true; S.ed = null; await loadOrders(true); leave(); note("info", `Deleted ${esc(label)}.`);
-      }).catch(e => { S.busy = ""; render(); note("bad", esc(JT.message(e))); });
-      return;
-    }
     if (a === "ready" || a === "unready") {
       const on = a === "ready";
       (on && (ed.dirty || !ed.id) ? save(null) : Promise.resolve(ed.id)).then(async id => {
