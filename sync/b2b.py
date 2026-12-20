@@ -114,10 +114,14 @@ def run(shop, conn, preview: bool = False) -> dict:
             chunk = gone[i:i + 250]
             res = shop.graphql(DEL, {"pl": pl, "ids": [f"{VGID}{v}" for v in chunk]})["priceListFixedPricesDelete"]
             done = {int(g.rsplit("/", 1)[-1]) for g in res.get("deletedFixedPriceVariantIds") or []}
-            for e in (res.get("userErrors") or [])[:3]:
+            # a variant deleted from Shopify can't have its fixed price removed ("Product variant ID does not exist"):
+            # there's nothing left to remove, so it counts as done (Dec 20: this failed the nightly run every night)
+            real = [e for e in (res.get("userErrors") or []) if "does not exist" not in (e.get("message") or "")]
+            for e in real[:3]:
                 errors.append(f"{key} delete: {e.get('message')}")
+            st["removed_gone"] = st.get("removed_gone", 0) + (len(chunk) - len(done) if res.get("userErrors") and not real else 0)
             # a variant Shopify no longer has a fixed price for (or no longer has at all) is dropped from our table too
-            drop = list(done) if res.get("userErrors") else chunk
+            drop = list(done) if real else chunk
             with conn.cursor() as cur:
                 cur.execute("delete from jt.b2b_fixed_prices where tier_key = %s and variant_id = any(%s)", (key, drop))
             conn.commit()
